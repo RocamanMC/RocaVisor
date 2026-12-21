@@ -2,9 +2,11 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use image::{imageops, RgbaImage};
+use gpui::RenderImage;
+use image::{imageops, Frame, RgbaImage};
 
 use crate::draw::{crop_rgba, rasterize_strokes_onto_rgba, DrawStroke};
 use crate::natural_sort::natural_cmp;
@@ -103,6 +105,15 @@ pub fn temp_dir() -> PathBuf {
     dir
 }
 
+/// Convierte un `RgbaImage` a `Arc<gpui::RenderImage>` (BGRA) directo en RAM/GPU.
+/// Cero archivos temporales en disco, cero parpadeo.
+pub fn rgba_to_render_image(mut rgba: RgbaImage) -> Arc<RenderImage> {
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([Frame::new(rgba)]))
+}
+
 pub fn load_preview_source_rgba(path: &Path, max_dim: u32) -> Option<RgbaImage> {
     let dyn_img = image::open(path).ok()?;
     let w = dyn_img.width();
@@ -115,42 +126,8 @@ pub fn load_preview_source_rgba(path: &Path, max_dim: u32) -> Option<RgbaImage> 
     Some(resized.to_rgba8())
 }
 
-pub fn render_preview_from_cache(src: &RgbaImage, adj: &ImageAdjustments) -> Result<PathBuf, String> {
-    let out = adj.apply_to_rgba(src.clone());
-    // Un solo archivo fijo reutilizado (sin llenar %TEMP% ni re-decodificar desde disco)
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let dir = temp_dir();
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("live_prev_") {
-                let _ = fs::remove_file(e.path());
-            }
-        }
-    }
-    let out_path = dir.join(format!("live_prev_{stamp}.png"));
-    out.save(&out_path)
-        .map_err(|e| format!("Error vista previa: {e}"))?;
-    Ok(out_path)
-}
-
-pub fn build_transformed_preview(path: &Path, adj: &ImageAdjustments) -> Result<PathBuf, String> {
-    if adj.is_identity() {
-        return Ok(path.to_path_buf());
-    }
-    let dyn_img = image::open(path).map_err(|e| format!("No se pudo abrir: {e}"))?;
-    let out = adj.apply_to_rgba(dyn_img.to_rgba8());
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let out_path = temp_dir().join(format!("preview_{stamp}.png"));
-    out.save(&out_path)
-        .map_err(|e| format!("Error generando vista previa: {e}"))?;
-    Ok(out_path)
+pub fn load_render_image(path: &Path, max_dim: u32) -> Option<Arc<RenderImage>> {
+    load_preview_source_rgba(path, max_dim).map(rgba_to_render_image)
 }
 
 pub fn copy_image_to_clipboard_ex(
