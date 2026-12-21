@@ -1,4 +1,5 @@
 /target
+/gpui-app/target
 **/*.rs.bk
 *.pdb
 *.log
