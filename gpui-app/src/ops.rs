@@ -178,15 +178,18 @@ pub fn save_image_as_ex(
     Ok(Some(dst))
 }
 
-pub fn sample_pixel_rgb(path: &Path, adj: &ImageAdjustments, u: f32, v: f32) -> Option<(u8, u8, u8)> {
-    let dyn_img = image::open(path).ok()?;
-    let rgba = adj.apply_to_rgba(dyn_img.to_rgba8());
+pub fn sample_cached_pixel(rgba: &RgbaImage, u: f32, v: f32) -> (u8, u8, u8) {
     let x = ((u.clamp(0.0, 1.0) * (rgba.width() as f32 - 1.0)).round() as u32)
         .min(rgba.width().saturating_sub(1));
     let y = ((v.clamp(0.0, 1.0) * (rgba.height() as f32 - 1.0)).round() as u32)
         .min(rgba.height().saturating_sub(1));
     let p = rgba.get_pixel(x, y);
-    Some((p[0], p[1], p[2]))
+    (p[0], p[1], p[2])
+}
+
+pub fn load_adjusted_rgba(path: &Path, adj: &ImageAdjustments) -> Option<RgbaImage> {
+    let dyn_img = image::open(path).ok()?;
+    Some(adj.apply_to_rgba(dyn_img.to_rgba8()))
 }
 
 pub fn paste_image_from_clipboard() -> Result<PathBuf, String> {

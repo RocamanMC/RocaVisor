@@ -40,6 +40,9 @@ impl AssetSource for EmbeddedAssets {
             "icons/search.svg" => Some(include_bytes!("../assets/icons/search.svg")),
             "icons/compare.svg" => Some(include_bytes!("../assets/icons/compare.svg")),
             "icons/sliders.svg" => Some(include_bytes!("../assets/icons/sliders.svg")),
+            "icons/line.svg" => Some(include_bytes!("../assets/icons/line.svg")),
+            "icons/arrow.svg" => Some(include_bytes!("../assets/icons/arrow.svg")),
+            "icons/square.svg" => Some(include_bytes!("../assets/icons/square.svg")),
             "app-icon.png" => Some(include_bytes!("../../assets/rocavisor.png")),
             _ => None,
         };

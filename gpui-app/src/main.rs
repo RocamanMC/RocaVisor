@@ -38,9 +38,9 @@ use metadata::extract_metadata;
 use ocr::{spawn_ocr_index, OcrEvent, OcrIndex};
 use draw::{contain_rect, normalize_crop, CropAspect, DrawStroke, DrawTool};
 use ops::{
-    build_transformed_preview, copy_image_to_clipboard_ex, paste_image_from_clipboard,
-    reveal_in_explorer, sample_pixel_rgb, save_image_as_ex, sort_files, transfer_file_to_dir,
-    ImageAdjustments, SortMode,
+    build_transformed_preview, copy_image_to_clipboard_ex, load_adjusted_rgba,
+    paste_image_from_clipboard, reveal_in_explorer, sample_cached_pixel, save_image_as_ex,
+    sort_files, transfer_file_to_dir, ImageAdjustments, SortMode,
 };
 use scanner::is_supported_image;
 use theme::{icon_btn, icon_label_btn, menu_row, pill_choice, svg_icon, toggle_row, Palette};
@@ -68,6 +68,29 @@ fn ext_upper(path: &Path) -> String {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_uppercase())
         .unwrap_or_else(|| "IMG".to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CropDragMode {
+    New,
+    Move,
+    Left,
+    Right,
+    Top,
+    Bottom,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelDrag {
+    InfoMove,
+    InfoResize,
+    EditorMove,
+    ThicknessSlide,
+    EditorSlide(char), // 'b', 'c', 's'
 }
 
 struct RocaVisorGpui {
@@ -127,6 +150,8 @@ struct RocaVisorGpui {
     crop_rect: Option<(f32, f32, f32, f32)>,
     crop_undo: Vec<Option<(f32, f32, f32, f32)>>,
     crop_drag_start: Option<(f32, f32)>,
+    crop_drag_mode: Option<CropDragMode>,
+    crop_drag_orig: Option<(f32, f32, f32, f32)>,
 
     // Pincel / formas rápidas (M)
     draw_mode: bool,
@@ -138,9 +163,20 @@ struct RocaVisorGpui {
     draw_active: bool,
     saved_drawings: HashMap<PathBuf, Vec<DrawStroke>>,
 
-    // Cuentagotas de color (Q)
+    // Cuentagotas de color (Q) con caché RGBA en RAM para 120 FPS instantáneos
     eyedropper_mode: bool,
+    eyedropper_cache: Option<image::RgbaImage>,
     hovered_color: Option<(u8, u8, u8, Point<Pixels>)>,
+
+    // Paneles flotantes arrastrables y redimensionables
+    info_pos: (f32, f32),
+    info_size: (f32, f32),
+    editor_pos: (f32, f32),
+    panel_drag: Option<(PanelDrag, Point<Pixels>, (f32, f32))>,
+    thickness_bar_origin_x: f32,
+    thickness_bar_width: f32,
+    adj_bar_origin_x: f32,
+    adj_bar_width: f32,
 
     // Dimensiones del lienzo actual (para mapear ratón -> imagen [0..1])
     last_stage_origin: Point<Pixels>,
@@ -190,6 +226,8 @@ impl RocaVisorGpui {
             crop_rect: None,
             crop_undo: Vec::new(),
             crop_drag_start: None,
+            crop_drag_mode: None,
+            crop_drag_orig: None,
             draw_mode: false,
             draw_tool: DrawTool::Freehand,
             draw_color: 0xf84848,
@@ -199,7 +237,16 @@ impl RocaVisorGpui {
             draw_active: false,
             saved_drawings: HashMap::new(),
             eyedropper_mode: false,
+            eyedropper_cache: None,
             hovered_color: None,
+            info_pos: (16.0, 62.0),
+            info_size: (310.0, 340.0),
+            editor_pos: (-1.0, 62.0),
+            panel_drag: None,
+            thickness_bar_origin_x: 0.0,
+            thickness_bar_width: 110.0,
+            adj_bar_origin_x: 0.0,
+            adj_bar_width: 160.0,
             last_stage_origin: point(px(0.0), px(52.0)),
             last_stage_size: size(px(1200.0), px(640.0)),
             current_img_dims: (1, 1),
@@ -278,6 +325,9 @@ impl RocaVisorGpui {
         self.preview_path = None;
         self.crop_rect = None;
         self.crop_drag_start = None;
+        self.crop_drag_mode = None;
+        self.crop_drag_orig = None;
+        self.eyedropper_cache = None;
         self.hovered_color = None;
         if let Some(p) = self.files.get(self.current) {
             self.current_img_dims = image::image_dimensions(p).unwrap_or((1, 1));
@@ -356,7 +406,36 @@ impl RocaVisorGpui {
         }
     }
 
+    fn ensure_eyedropper_cache(&mut self) {
+        if self.eyedropper_cache.is_none() {
+            if let Some(path) = self.files.get(self.current) {
+                self.eyedropper_cache = load_adjusted_rgba(path, &self.adj);
+            }
+        }
+    }
+
+    fn hit_test_crop_handle(rect: (f32, f32, f32, f32), uv: (f32, f32), tol_u: f32, tol_v: f32) -> CropDragMode {
+        let (u0, v0, u1, v1) = rect;
+        let near_l = (uv.0 - u0).abs() <= tol_u && uv.1 >= v0 - tol_v && uv.1 <= v1 + tol_v;
+        let near_r = (uv.0 - u1).abs() <= tol_u && uv.1 >= v0 - tol_v && uv.1 <= v1 + tol_v;
+        let near_t = (uv.1 - v0).abs() <= tol_v && uv.0 >= u0 - tol_u && uv.0 <= u1 + tol_u;
+        let near_b = (uv.1 - v1).abs() <= tol_v && uv.0 >= u0 - tol_u && uv.0 <= u1 + tol_u;
+        match (near_l, near_r, near_t, near_b) {
+            (true, _, true, _) => CropDragMode::TopLeft,
+            (_, true, true, _) => CropDragMode::TopRight,
+            (true, _, _, true) => CropDragMode::BottomLeft,
+            (_, true, _, true) => CropDragMode::BottomRight,
+            (true, _, _, _) => CropDragMode::Left,
+            (_, true, _, _) => CropDragMode::Right,
+            (_, _, true, _) => CropDragMode::Top,
+            (_, _, _, true) => CropDragMode::Bottom,
+            _ if uv.0 >= u0 && uv.0 <= u1 && uv.1 >= v0 && uv.1 <= v1 => CropDragMode::Move,
+            _ => CropDragMode::New,
+        }
+    }
+
     fn rebuild_preview(&mut self, cx: &mut Context<Self>) {
+        self.eyedropper_cache = None;
         if self.adj.is_identity() {
             self.preview_path = None;
             cx.notify();
@@ -802,10 +881,9 @@ impl RocaVisorGpui {
 
     fn canvas_bg_hex(&self, p: Palette) -> u32 {
         match self.config.canvas_bg {
-            CanvasBg::Ambient | CanvasBg::Dark => p.stage_bg,
+            CanvasBg::Ambient | CanvasBg::Dark | CanvasBg::Checker => p.stage_bg,
             CanvasBg::Black => 0x050506,
-            CanvasBg::Gray => 0x2f3033,
-            CanvasBg::Checker => p.stage_bg,
+            CanvasBg::Gray => 0x383a3f,
         }
     }
 
@@ -1589,12 +1667,19 @@ impl RocaVisorGpui {
             )
     }
 
-    fn render_editor_panel(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_editor_panel(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ex = if self.editor_pos.0 < 0.0 {
+            (f32::from(window.viewport_size().width) - 306.0).max(16.0)
+        } else {
+            self.editor_pos.0
+        };
+        let ey = self.editor_pos.1;
         div()
+            .id("editor-card")
             .absolute()
-            .top(px(62.0))
-            .right(px(16.0))
-            .w(px(280.0))
+            .left(px(ex))
+            .top(px(ey))
+            .w(px(290.0))
             .p_4()
             .rounded(px(14.0))
             .bg(rgb(p.panel))
@@ -1606,10 +1691,18 @@ impl RocaVisorGpui {
             .gap_3()
             .child(
                 div()
+                    .id("editor-drag-hdr")
+                    .cursor_grab()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _, _| {
+                            this.panel_drag = Some((PanelDrag::EditorMove, ev.position, (ex, ey)));
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1748,17 +1841,77 @@ impl RocaVisorGpui {
                     )
                     .child(
                         div()
+                            .id(("adj-sl", key.as_bytes()[0] as usize))
+                            .relative()
                             .flex_1()
-                            .h(px(6.0))
-                            .rounded(px(999.0))
-                            .bg(rgb(p.border))
-                            .overflow_hidden()
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    let ch = key.chars().next().unwrap_or('b');
+                                    this.panel_drag =
+                                        Some((PanelDrag::EditorSlide(ch), ev.position, (0.0, 0.0)));
+                                    if this.adj_bar_width > 1.0 {
+                                        let t = ((f32::from(ev.position.x) - this.adj_bar_origin_x)
+                                            / this.adj_bar_width)
+                                            .clamp(0.0, 1.0);
+                                        let nv = (-100.0 + t * 200.0).round();
+                                        match ch {
+                                            'b' => this.adj.brightness = nv,
+                                            'c' => this.adj.contrast = nv,
+                                            _ => this.adj.saturation = nv,
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                canvas(
+                                    {
+                                        let view = cx.entity().clone();
+                                        move |bounds, _, cx| {
+                                            let _ = view.update(cx, |this, _| {
+                                                this.adj_bar_origin_x = f32::from(bounds.origin.x);
+                                                this.adj_bar_width =
+                                                    f32::from(bounds.size.width).max(1.0);
+                                            });
+                                        }
+                                    },
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
                             .child(
                                 div()
-                                    .w(relative(pct))
-                                    .h_full()
+                                    .w_full()
+                                    .h(px(6.0))
                                     .rounded(px(999.0))
-                                    .bg(rgb(p.accent)),
+                                    .bg(rgb(p.border))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(relative(pct))
+                                            .h_full()
+                                            .rounded(px(999.0))
+                                            .bg(rgb(p.accent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(relative(pct))
+                                    .ml(px(-5.0))
+                                    .w(px(11.0))
+                                    .h(px(11.0))
+                                    .rounded(px(999.0))
+                                    .bg(rgb(p.text))
+                                    .border_2()
+                                    .border_color(rgb(p.accent))
+                                    .shadow_sm(),
                             ),
                     )
                     .child(
@@ -1839,15 +1992,18 @@ impl RocaVisorGpui {
 
     fn render_draw_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let tools = [
-            ("Lápiz", DrawTool::Freehand),
-            ("Línea", DrawTool::Line),
-            ("Flecha", DrawTool::Arrow),
-            ("Rect.", DrawTool::Rect),
+            ("icons/pencil.svg", DrawTool::Freehand),
+            ("icons/line.svg", DrawTool::Line),
+            ("icons/arrow.svg", DrawTool::Arrow),
+            ("icons/square.svg", DrawTool::Rect),
         ];
         let colors: [u32; 8] = [
             0xf84848, 0xfb923c, 0xfacc15, 0x4ade80, 0x38bdf8, 0xc084fc, 0xf8fafc, 0x121216,
         ];
-        let thicknesses: [f32; 5] = [2.0, 5.0, 10.0, 18.0, 28.0];
+        let frac = ((self.draw_thickness - 1.0) / 39.0).clamp(0.0, 1.0);
+        let slider_w = 110.0_f32;
+        let knob_x = (slider_w * frac - 6.0).clamp(0.0, slider_w - 12.0);
+        let dot_d = (self.draw_thickness * 0.72).clamp(4.0, 22.0);
 
         div()
             .absolute()
@@ -1869,10 +2025,11 @@ impl RocaVisorGpui {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .children(tools.into_iter().enumerate().map(|(i, (lbl, tool))| {
-                        pill_choice(
+                    // 5 iconos SVG nítidos: Lápiz, Línea, Flecha, Rectángulo y Cuentagotas
+                    .children(tools.into_iter().enumerate().map(|(i, (icon, tool))| {
+                        icon_btn(
                             ("dt", i),
-                            lbl,
+                            icon,
                             p,
                             !self.eyedropper_mode && self.draw_tool == tool,
                         )
@@ -1886,10 +2043,14 @@ impl RocaVisorGpui {
                         icon_btn("dt-eye", "icons/eyedropper.svg", p, self.eyedropper_mode)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.eyedropper_mode = !this.eyedropper_mode;
+                                if this.eyedropper_mode {
+                                    this.ensure_eyedropper_cache();
+                                }
                                 cx.notify();
                             })),
                     )
-                    .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(p.border)))
+                    .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(p.border)))
+                    // 8 colores circulares
                     .children(colors.into_iter().enumerate().map(|(i, c)| {
                         let sel = self.draw_color == c;
                         div()
@@ -1906,17 +2067,116 @@ impl RocaVisorGpui {
                                 cx.notify();
                             }))
                     }))
-                    .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(p.border)))
-                    .children(thicknesses.into_iter().enumerate().map(|(i, th)| {
-                        let sel = (self.draw_thickness - th).abs() < 0.1;
-                        pill_choice(("dth", i), format!("{th:.0}"), p, sel).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                this.draw_thickness = th;
-                                cx.notify();
-                            },
-                        ))
-                    }))
-                    .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(p.border)))
+                    .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(p.border)))
+                    // Deslizador de grosor + vista previa circular en vivo
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("thickness-slider")
+                                    .relative()
+                                    .w(px(slider_w))
+                                    .h(px(22.0))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                            this.panel_drag = Some((
+                                                PanelDrag::ThicknessSlide,
+                                                ev.position,
+                                                (this.draw_thickness, 0.0),
+                                            ));
+                                            if this.thickness_bar_width > 1.0 {
+                                                let t = ((f32::from(ev.position.x)
+                                                    - this.thickness_bar_origin_x)
+                                                    / this.thickness_bar_width)
+                                                    .clamp(0.0, 1.0);
+                                                this.draw_thickness = (1.0 + t * 39.0).round();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        canvas(
+                                            {
+                                                let view = cx.entity().clone();
+                                                move |bounds, _, cx| {
+                                                    let _ = view.update(cx, |this, _| {
+                                                        this.thickness_bar_origin_x =
+                                                            f32::from(bounds.origin.x);
+                                                        this.thickness_bar_width =
+                                                            f32::from(bounds.size.width).max(1.0);
+                                                    });
+                                                }
+                                            },
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .size_full(),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(5.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(p.border))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(relative(frac))
+                                                    .h_full()
+                                                    .rounded(px(999.0))
+                                                    .bg(rgb(p.accent)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .left(px(knob_x))
+                                            .w(px(12.0))
+                                            .h(px(12.0))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(p.text))
+                                            .border_2()
+                                            .border_color(rgb(p.accent))
+                                            .shadow_sm(),
+                                    ),
+                            )
+                            // Vista previa en vivo del grosor y color
+                            .child(
+                                div()
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(7.0))
+                                    .bg(rgb(p.bar))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px(dot_d))
+                                            .h(px(dot_d))
+                                            .rounded(px(999.0))
+                                            .bg(rgb(self.draw_color)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(format!("{:.0}px", self.draw_thickness)),
+                            ),
+                    )
+                    .child(div().w(px(1.0)).h(px(22.0)).bg(rgb(p.border)))
                     .child(
                         icon_btn("dr-undo", "icons/undo.svg", p, false)
                             .on_click(cx.listener(|this, _, _, cx| this.undo_last(cx))),
@@ -2077,11 +2337,12 @@ impl RocaVisorGpui {
             .unwrap_or_else(|_| "—".to_string());
 
         div()
+            .id("info-card")
             .absolute()
-            .top(px(62.0))
-            .left(px(16.0))
-            .w(px(310.0))
-            .max_h(px(460.0))
+            .left(px(self.info_pos.0))
+            .top(px(self.info_pos.1))
+            .w(px(self.info_size.0))
+            .h(px(self.info_size.1))
             .p_4()
             .rounded(px(14.0))
             .bg(rgb(p.panel))
@@ -2091,12 +2352,21 @@ impl RocaVisorGpui {
             .flex()
             .flex_col()
             .gap_2()
+            .overflow_hidden()
             .child(
                 div()
+                    .id("info-drag-hdr")
+                    .cursor_grab()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.panel_drag = Some((PanelDrag::InfoMove, ev.position, this.info_pos));
+                        }),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -2189,7 +2459,8 @@ impl RocaVisorGpui {
                     } else {
                         div()
                             .id("meta-scroll")
-                            .max_h(px(190.0))
+                            .flex_1()
+                            .min_h_0()
                             .overflow_y_scroll()
                             .flex()
                             .flex_col()
@@ -2206,6 +2477,33 @@ impl RocaVisorGpui {
                             .into_any_element()
                     })
             })
+            .child(
+                div()
+                    .id("info-resize-grip")
+                    .absolute()
+                    .right(px(2.0))
+                    .bottom(px(2.0))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .cursor_nwse_resize()
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            this.panel_drag = Some((PanelDrag::InfoResize, ev.position, this.info_size));
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .border_r_2()
+                            .border_b_2()
+                            .border_color(rgb(p.muted)),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -2458,10 +2756,14 @@ impl RocaVisorGpui {
 
     fn render_stage(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let current_path = self.active_display_path();
-        let mat_color = match self.config.editorial_border {
-            EditorialBorder::None => None,
-            EditorialBorder::White => Some(0xf5f0e8),
-            EditorialBorder::Black => Some(0x0f0e0d),
+        let mat_color = if p.is_editorial {
+            match self.config.editorial_border {
+                EditorialBorder::None => None,
+                EditorialBorder::White => Some(0xf5f0e8),
+                EditorialBorder::Black => Some(0x0f0e0d),
+            }
+        } else {
+            None
         };
         let z = self.zoom_scale;
 
@@ -2495,23 +2797,32 @@ impl RocaVisorGpui {
             }))
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                 if this.eyedropper_mode {
-                    if let (Some(uv), Some(path)) = (this.pos_to_uv(ev.position), this.files.get(this.current).cloned()) {
-                        if let Some((r, g, b)) = sample_pixel_rgb(&path, &this.adj, uv.0, uv.1) {
-                            let hex = format!("#{r:02X}{g:02X}{b:02X}");
-                            this.draw_color = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
-                            cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
-                            this.set_toast(format!("Color copiado: {hex}"), cx);
-                            this.eyedropper_mode = false;
-                            this.hovered_color = None;
-                        }
+                    this.ensure_eyedropper_cache();
+                    if let (Some(uv), Some(rgba)) = (this.pos_to_uv(ev.position), this.eyedropper_cache.as_ref()) {
+                        let (r, g, b) = sample_cached_pixel(rgba, uv.0, uv.1);
+                        let hex = format!("#{r:02X}{g:02X}{b:02X}");
+                        this.draw_color = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                        cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
+                        this.set_toast(format!("Color copiado: {hex}"), cx);
+                        this.eyedropper_mode = false;
+                        this.hovered_color = None;
                     }
                     return;
                 }
                 if this.crop_mode {
                     if let Some(uv) = this.pos_to_uv(ev.position) {
                         this.crop_undo.push(this.crop_rect);
+                        let mode = if let Some(cr) = this.crop_rect {
+                            Self::hit_test_crop_handle(cr, uv, 0.035, 0.035)
+                        } else {
+                            CropDragMode::New
+                        };
+                        this.crop_drag_mode = Some(mode);
                         this.crop_drag_start = Some(uv);
-                        this.crop_rect = Some((uv.0, uv.1, uv.0, uv.1));
+                        this.crop_drag_orig = this.crop_rect;
+                        if mode == CropDragMode::New {
+                            this.crop_rect = Some((uv.0, uv.1, uv.0, uv.1));
+                        }
                         cx.notify();
                     }
                 } else if this.draw_mode {
@@ -2535,24 +2846,65 @@ impl RocaVisorGpui {
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.eyedropper_mode {
-                    if let (Some(uv), Some(path)) = (this.pos_to_uv(ev.position), this.files.get(this.current).cloned()) {
-                        if let Some((r, g, b)) = sample_pixel_rgb(&path, &this.adj, uv.0, uv.1) {
-                            this.hovered_color = Some((r, g, b, ev.position));
-                            cx.notify();
-                        }
+                    this.ensure_eyedropper_cache();
+                    if let (Some(uv), Some(rgba)) = (this.pos_to_uv(ev.position), this.eyedropper_cache.as_ref()) {
+                        let (r, g, b) = sample_cached_pixel(rgba, uv.0, uv.1);
+                        this.hovered_color = Some((r, g, b, ev.position));
+                        cx.notify();
                     }
                     return;
                 }
-                if let Some(start) = this.crop_drag_start {
+                if let (Some(mode), Some(start)) = (this.crop_drag_mode, this.crop_drag_start) {
                     if let Some(uv) = this.pos_to_uv(ev.position) {
-                        let cr = normalize_crop(
-                            start,
-                            uv,
-                            this.crop_aspect,
-                            this.current_img_dims.0 as f32,
-                            this.current_img_dims.1 as f32,
-                        );
-                        this.crop_rect = Some(cr);
+                        match mode {
+                            CropDragMode::New => {
+                                this.crop_rect = Some(normalize_crop(
+                                    start,
+                                    uv,
+                                    this.crop_aspect,
+                                    this.current_img_dims.0 as f32,
+                                    this.current_img_dims.1 as f32,
+                                ));
+                            }
+                            CropDragMode::Move => {
+                                if let Some((u0, v0, u1, v1)) = this.crop_drag_orig {
+                                    let w = u1 - u0;
+                                    let h = v1 - v0;
+                                    let nu0 = (u0 + (uv.0 - start.0)).clamp(0.0, (1.0 - w).max(0.0));
+                                    let nv0 = (v0 + (uv.1 - start.1)).clamp(0.0, (1.0 - h).max(0.0));
+                                    this.crop_rect = Some((nu0, nv0, nu0 + w, nv0 + h));
+                                }
+                            }
+                            other => {
+                                if let Some((mut u0, mut v0, mut u1, mut v1)) = this.crop_drag_orig {
+                                    let min_sz = 0.02;
+                                    match other {
+                                        CropDragMode::Left => u0 = uv.0.clamp(0.0, u1 - min_sz),
+                                        CropDragMode::Right => u1 = uv.0.clamp(u0 + min_sz, 1.0),
+                                        CropDragMode::Top => v0 = uv.1.clamp(0.0, v1 - min_sz),
+                                        CropDragMode::Bottom => v1 = uv.1.clamp(v0 + min_sz, 1.0),
+                                        CropDragMode::TopLeft => {
+                                            u0 = uv.0.clamp(0.0, u1 - min_sz);
+                                            v0 = uv.1.clamp(0.0, v1 - min_sz);
+                                        }
+                                        CropDragMode::TopRight => {
+                                            u1 = uv.0.clamp(u0 + min_sz, 1.0);
+                                            v0 = uv.1.clamp(0.0, v1 - min_sz);
+                                        }
+                                        CropDragMode::BottomLeft => {
+                                            u0 = uv.0.clamp(0.0, u1 - min_sz);
+                                            v1 = uv.1.clamp(v0 + min_sz, 1.0);
+                                        }
+                                        CropDragMode::BottomRight => {
+                                            u1 = uv.0.clamp(u0 + min_sz, 1.0);
+                                            v1 = uv.1.clamp(v0 + min_sz, 1.0);
+                                        }
+                                        _ => {}
+                                    }
+                                    this.crop_rect = Some((u0, v0, u1, v1));
+                                }
+                            }
+                        }
                         cx.notify();
                     }
                 } else if this.draw_active {
@@ -2568,8 +2920,10 @@ impl RocaVisorGpui {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if this.crop_drag_start.is_some() {
+                if this.crop_drag_mode.is_some() {
+                    this.crop_drag_mode = None;
                     this.crop_drag_start = None;
+                    this.crop_drag_orig = None;
                     if let Some((u0, v0, u1, v1)) = this.crop_rect {
                         if (u1 - u0).abs() < 0.01 || (v1 - v0).abs() < 0.01 {
                             this.crop_rect = None;
@@ -2810,6 +3164,22 @@ impl RocaVisorGpui {
                             pb.line_to(point(px(x0), px(y0)));
                             if let Ok(path) = pb.build() {
                                 window.paint_path(path, rgb(accent_col));
+                            }
+                            // 8 tiradores visibles (4 esquinas + 4 lados) para redimensionar
+                            let mx = (x0 + x1) * 0.5;
+                            let my = (y0 + y1) * 0.5;
+                            let hs = 8.0_f32;
+                            for (hx, hy) in [
+                                (x0, y0), (x1, y0), (x0, y1), (x1, y1),
+                                (mx, y0), (mx, y1), (x0, my), (x1, my),
+                            ] {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(hx - hs * 0.5), px(hy - hs * 0.5)),
+                                        size(px(hs), px(hs)),
+                                    ),
+                                    rgb(0xffffff),
+                                ));
                             }
                         }
                     },
@@ -3142,6 +3512,53 @@ impl Render for RocaVisorGpui {
         div()
             .id("root")
             .track_focus(&self.focus_handle)
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((drag, start_pos, orig)) = this.panel_drag {
+                    let dx = f32::from(ev.position.x) - f32::from(start_pos.x);
+                    let dy = f32::from(ev.position.y) - f32::from(start_pos.y);
+                    match drag {
+                        PanelDrag::InfoMove => {
+                            this.info_pos = ((orig.0 + dx).max(0.0), (orig.1 + dy).max(52.0));
+                        }
+                        PanelDrag::InfoResize => {
+                            this.info_size = ((orig.0 + dx).max(220.0), (orig.1 + dy).max(160.0));
+                        }
+                        PanelDrag::EditorMove => {
+                            this.editor_pos = ((orig.0 + dx).max(0.0), (orig.1 + dy).max(52.0));
+                        }
+                        PanelDrag::ThicknessSlide => {
+                            if this.thickness_bar_width > 1.0 {
+                                let t = ((f32::from(ev.position.x) - this.thickness_bar_origin_x)
+                                    / this.thickness_bar_width)
+                                    .clamp(0.0, 1.0);
+                                this.draw_thickness = (1.0 + t * 39.0).round();
+                            }
+                        }
+                        PanelDrag::EditorSlide(ch) => {
+                            if this.adj_bar_width > 1.0 {
+                                let t = ((f32::from(ev.position.x) - this.adj_bar_origin_x)
+                                    / this.adj_bar_width)
+                                    .clamp(0.0, 1.0);
+                                let nv = (-100.0 + t * 200.0).round();
+                                match ch {
+                                    'b' => this.adj.brightness = nv,
+                                    'c' => this.adj.contrast = nv,
+                                    _ => this.adj.saturation = nv,
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if let Some((drag, _, _)) = this.panel_drag.take() {
+                    if matches!(drag, PanelDrag::EditorSlide(_)) {
+                        this.rebuild_preview(cx);
+                    }
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.as_str();
                 // Si está abierto el diálogo de renombrar, captura escritura
@@ -3362,7 +3779,7 @@ impl Render for RocaVisorGpui {
                 d.child(self.render_info_card(p, cx))
             })
             .when(self.editor_open && !self.files.is_empty() && !self.grid_mode, |d| {
-                d.child(self.render_editor_panel(p, cx))
+                d.child(self.render_editor_panel(p, window, cx))
             })
             .when(self.settings_open, |d| {
                 d.child(self.render_settings_popover(p, cx))
