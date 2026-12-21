@@ -12,6 +12,7 @@ use egui::{
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 
+use crate::ai::{spawn_visual_index, spawn_visual_search, AiEvent};
 use crate::config::{AppConfig, CanvasBg, EditorialBorder, UiTheme, WheelMode};
 use crate::image_ops::{sort_files, transfer_file_to_dir, ImageAdjustments, SortMode};
 use crate::loader::{CacheEntry, ImageData, ImageLoader, LoadedImage, PRELOAD_RADIUS};
@@ -266,6 +267,11 @@ pub struct RocaVisorApp {
     ocr_rx: Option<Receiver<OcrEvent>>,
     ocr_status: Option<String>,
 
+    // Búsqueda visual IA opcional (CLIP ONNX en proceso Python aparte)
+    ai_rx: Option<Receiver<AiEvent>>,
+    ai_status: Option<String>,
+    ai_filter_paths: Option<std::collections::HashSet<String>>,
+
     // Estado de UI
     fullscreen: bool,
     toast: Option<(String, Instant)>,
@@ -353,6 +359,9 @@ impl RocaVisorApp {
             ocr_index: OcrIndex::load(),
             ocr_rx: None,
             ocr_status: None,
+            ai_rx: None,
+            ai_status: None,
+            ai_filter_paths: None,
             fullscreen: false,
             toast: None,
             last_window_title: String::new(),
@@ -418,6 +427,82 @@ impl RocaVisorApp {
         self.ocr_rx = Some(spawn_ocr_index(folder));
         self.ocr_status = Some("OCR iniciando...".to_string());
         self.set_toast("Indexando texto en segundo plano (proceso aparte)...");
+    }
+
+    fn start_ai_indexing(&mut self) {
+        if self.ai_rx.is_some() {
+            self.set_toast("La IA visual ya está trabajando");
+            return;
+        }
+        let Some(folder) = self.current_folder.clone() else {
+            self.set_toast("Abre primero una carpeta de imágenes");
+            return;
+        };
+        self.ai_rx = Some(spawn_visual_index(folder));
+        self.ai_status = Some("IA iniciando...".to_string());
+        self.set_toast("Indexando fotos con CLIP (1ª vez descarga ~150 MB)...");
+    }
+
+    fn start_ai_search(&mut self) {
+        let q = self.gallery_search.trim().to_string();
+        if q.is_empty() {
+            self.set_toast("Escribe primero qué quieres buscar");
+            return;
+        }
+        if self.ai_rx.is_some() {
+            self.set_toast("La IA visual ya está trabajando");
+            return;
+        }
+        self.ai_rx = Some(spawn_visual_search(q));
+        self.ai_status = Some("IA buscando...".to_string());
+    }
+
+    fn poll_ai(&mut self, ctx: &egui::Context) {
+        let events: Vec<AiEvent> = {
+            let Some(ref rx) = self.ai_rx else {
+                return;
+            };
+            let mut buf = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                buf.push(ev);
+            }
+            buf
+        };
+        let mut finished = false;
+        for ev in events {
+            match ev {
+                AiEvent::IndexProgress(done, total) => {
+                    if total > 0 {
+                        self.ai_status = Some(format!("IA {done}/{total}"));
+                    } else {
+                        self.ai_status = Some("IA preparando modelo...".to_string());
+                    }
+                }
+                AiEvent::IndexDone(summary) => {
+                    self.ai_status = None;
+                    self.set_toast(summary);
+                    finished = true;
+                }
+                AiEvent::SearchDone(hits) => {
+                    let count = hits.len();
+                    self.ai_filter_paths = Some(hits);
+                    self.ai_status = None;
+                    self.set_toast(format!("Búsqueda IA: {count} coincidencia(s)"));
+                    finished = true;
+                }
+                AiEvent::Error(err) => {
+                    self.ai_status = None;
+                    self.set_toast(err);
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.ai_rx = None;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
     }
 
     fn poll_ocr(&mut self, ctx: &egui::Context) {
@@ -2782,6 +2867,25 @@ impl RocaVisorApp {
                                     self.start_ocr_indexing();
                                     ui.close_menu();
                                 }
+                                let ai_label = self
+                                    .ai_status
+                                    .as_deref()
+                                    .unwrap_or("Indexar visual IA (CLIP)");
+                                if Self::theme_btn(
+                                    ui,
+                                    p,
+                                    ai_label,
+                                    self.ai_rx.is_some(),
+                                    self.current_folder.is_some() && self.ai_rx.is_none(),
+                                )
+                                .on_hover_text(
+                                    "Búsqueda visual opcional (CLIP ONNX en proceso aparte; 1ª vez ~150 MB)",
+                                )
+                                .clicked()
+                                {
+                                    self.start_ai_indexing();
+                                    ui.close_menu();
+                                }
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -3355,9 +3459,38 @@ impl RocaVisorApp {
             ui.add(search);
             if !self.gallery_search.is_empty() && Self::theme_btn(ui, p, "Limpiar", false, true).clicked() {
                 self.gallery_search.clear();
+                self.ai_filter_paths = None;
             }
 
             ui.add_space(10.0);
+            let ai_search_label = self
+                .ai_status
+                .as_deref()
+                .unwrap_or("Buscar IA");
+            if Self::theme_btn(
+                ui,
+                p,
+                ai_search_label,
+                self.ai_filter_paths.is_some() || self.ai_rx.is_some(),
+                !self.gallery_search.trim().is_empty() && self.ai_rx.is_none(),
+            )
+            .on_hover_text("Buscar por contenido visual (CLIP ONNX, ej. 'perro en la playa', 'minecraft')")
+            .clicked()
+            {
+                self.start_ai_search();
+            }
+            if Self::theme_btn(
+                ui,
+                p,
+                "Indexar IA",
+                self.ai_rx.is_some(),
+                self.current_folder.is_some() && self.ai_rx.is_none(),
+            )
+            .on_hover_text("Indexar visualmente esta carpeta con CLIP ONNX (proceso aparte)")
+            .clicked()
+            {
+                self.start_ai_indexing();
+            }
             let ocr_btn_label = self
                 .ocr_status
                 .as_deref()
@@ -3404,8 +3537,14 @@ impl RocaVisorApp {
                 if query.is_empty() {
                     true
                 } else {
+                    let ai_match = self
+                        .ai_filter_paths
+                        .as_ref()
+                        .map(|set| set.contains(&path.to_string_lossy().to_lowercase()))
+                        .unwrap_or(false);
                     file_name_str(path).to_lowercase().contains(&query)
                         || self.ocr_index.matches(path, &query)
+                        || ai_match
                 }
             })
             .map(|(i, _)| i)
@@ -4594,6 +4733,7 @@ impl eframe::App for RocaVisorApp {
         self.handle_dropped_files(ctx);
         self.poll_scan(ctx);
         self.poll_ocr(ctx);
+        self.poll_ai(ctx);
         self.thumbs.poll_ready();
         self.sync_displayed_from_cache(ctx);
         self.sync_metadata_if_needed();
