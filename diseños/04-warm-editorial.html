@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RocaVisor - 04 Warm Editorial</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: #1c1917;
+      color: #f5f0e8;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .topbar {
+      height: 56px;
+      padding: 0 28px;
+      border-bottom: 1px solid #2e2925;
+      background: #171412;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .group { display: flex; align-items: center; gap: 10px; }
+    .btn {
+      background: transparent;
+      border: 1px solid #3c342e;
+      color: #d6cfc2;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .btn.active { background: #d97706; border-color: #d97706; color: #1c1917; font-weight: 600; }
+    .title {
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 17px;
+      letter-spacing: .2px;
+      color: #f5f0e8;
+      margin-left: 10px;
+    }
+    .canvas {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 32px;
+    }
+    .frame {
+      width: min(900px, 86vw);
+      height: min(60vh, 500px);
+      background: #f5f0e8;
+      padding: 14px;
+      border-radius: 3px;
+      box-shadow: 0 28px 70px rgba(0,0,0,.6);
+    }
+    .frame svg { width: 100%; height: 100%; display: block; }
+    .bottombar {
+      height: 48px;
+      padding: 0 28px;
+      border-top: 1px solid #2e2925;
+      background: #171412;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: #a8a29e;
+    }
+    .scrubber { width: 220px; height: 4px; background: #3c342e; border-radius: 99px; position: relative; }
+    .scrubber-fill { width: 28%; height: 100%; background: #d97706; border-radius: 99px; }
+    .scrubber-dot { position: absolute; left: 28%; top: 50%; transform: translate(-50%,-50%); width: 10px; height: 10px; border-radius: 50%; background: #f5f0e8; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="group">
+      <button class="btn">Abrir</button>
+      <button class="btn">Galería</button>
+      <span class="title">Atardecer en Granada.jpg</span>
+    </div>
+    <div class="group">
+      <button class="btn">−</button>
+      <button class="btn active">Ajustar</button>
+      <button class="btn">+</button>
+      <button class="btn">Recortar</button>
+      <button class="btn">Más</button>
+    </div>
+  </header>
+  <main class="canvas">
+    <div class="frame">
+      <svg viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <linearGradient id="g4" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#451a03"/>
+            <stop offset="45%" stop-color="#c2410c"/>
+            <stop offset="100%" stop-color="#fbbf24"/>
+          </linearGradient>
+        </defs>
+        <rect width="800" height="450" fill="url(#g4)"/>
+        <circle cx="400" cy="280" r="68" fill="#fef3c7" opacity="0.82"/>
+        <path d="M0 320 Q200 265 400 315 T800 295 L800 450 L0 450 Z" fill="#292524"/>
+      </svg>
+    </div>
+  </main>
+  <footer class="bottombar">
+    <span>7 de 317</span>
+    <div class="scrubber"><div class="scrubber-fill"></div><div class="scrubber-dot"></div></div>
+    <span>3840 × 2160 · JPG · 4.12 MB · 68%</span>
+  </footer>
+</body>
+</html>

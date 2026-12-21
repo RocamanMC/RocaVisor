@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RocaVisor - 02 Arctic Light</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+      background: #f4f5f7;
+      color: #18181b;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .topbar {
+      height: 54px;
+      padding: 0 22px;
+      background: #ffffff;
+      border-bottom: 1px solid #e4e4e7;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .group { display: flex; align-items: center; gap: 6px; }
+    .btn {
+      background: #ffffff;
+      border: 1px solid #e4e4e7;
+      color: #3f3f46;
+      padding: 6px 13px;
+      border-radius: 8px;
+      font-size: 13px;
+      cursor: pointer;
+      box-shadow: 0 1px 2px rgba(0,0,0,.04);
+    }
+    .btn:hover { background: #f4f4f5; }
+    .btn.active { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .title { font-size: 13.5px; font-weight: 600; color: #18181b; margin-left: 8px; }
+    .canvas {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+    }
+    .frame {
+      width: min(920px, 88vw);
+      height: min(62vh, 520px);
+      background: #fff;
+      padding: 8px;
+      border-radius: 14px;
+      border: 1px solid #e4e4e7;
+      box-shadow: 0 20px 50px rgba(0,0,0,.09);
+    }
+    .frame svg { width: 100%; height: 100%; border-radius: 8px; display: block; }
+    .bottombar {
+      height: 46px;
+      padding: 0 22px;
+      background: #ffffff;
+      border-top: 1px solid #e4e4e7;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: #71717a;
+    }
+    .scrubber { width: 240px; height: 5px; background: #e4e4e7; border-radius: 99px; position: relative; }
+    .scrubber-fill { width: 42%; height: 100%; background: #2563eb; border-radius: 99px; }
+    .scrubber-dot { position: absolute; left: 42%; top: 50%; transform: translate(-50%,-50%); width: 12px; height: 12px; border-radius: 50%; background: #2563eb; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.25); }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="group">
+      <button class="btn">Abrir</button>
+      <button class="btn">Carpeta</button>
+      <button class="btn">Galería</button>
+      <span class="title">vacaciones_costa.jpg</span>
+    </div>
+    <div class="group">
+      <button class="btn">−</button>
+      <button class="btn active">Ajustar</button>
+      <button class="btn">+</button>
+      <button class="btn">1:1</button>
+      <button class="btn">Recortar</button>
+      <button class="btn">Más</button>
+    </div>
+  </header>
+  <main class="canvas">
+    <div class="frame">
+      <svg viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <linearGradient id="g2" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#93c5fd"/>
+            <stop offset="60%" stop-color="#e0f2fe"/>
+            <stop offset="100%" stop-color="#fef3c7"/>
+          </linearGradient>
+        </defs>
+        <rect width="800" height="450" fill="url(#g2)"/>
+        <circle cx="580" cy="120" r="46" fill="#fde047"/>
+        <path d="M0 300 Q200 260 400 300 T800 290 L800 450 L0 450 Z" fill="#0284c7" opacity="0.75"/>
+        <path d="M0 365 Q240 340 520 375 T800 355 L800 450 L0 450 Z" fill="#f5deb3"/>
+      </svg>
+    </div>
+  </main>
+  <footer class="bottombar">
+    <span>14 / 317</span>
+    <div class="scrubber"><div class="scrubber-fill"></div><div class="scrubber-dot"></div></div>
+    <span>Zoom 82% · 1920×1080 · JPG · 1.84 MB</span>
+  </footer>
+</body>
+</html>

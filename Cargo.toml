@@ -1,0 +1,32 @@
+[package]
+name = "rocavisor"
+version = "0.2.0"
+edition = "2021"
+description = "Visor de imágenes ultrarrápido y ligero para Windows"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "ico", "tiff", "tga", "qoi"] }
+rfd = "0.15"
+arboard = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+trash = "5"
+resvg = "0.44"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

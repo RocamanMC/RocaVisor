@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RocaVisor - 03 Cyber Neon</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      min-height: 100vh;
+      font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+      background: radial-gradient(circle at 20% 10%, #161438 0%, #070712 60%, #04040a 100%);
+      color: #e2e8f0;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .topbar {
+      height: 52px;
+      padding: 0 20px;
+      border-bottom: 1px solid rgba(34,211,238,.28);
+      background: rgba(7, 10, 22, 0.9);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .group { display: flex; align-items: center; gap: 8px; }
+    .btn {
+      background: rgba(34,211,238,.08);
+      border: 1px solid rgba(34,211,238,.35);
+      color: #67e8f9;
+      padding: 5px 12px;
+      border-radius: 4px;
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+    }
+    .btn.active { background: #22d3ee; color: #041018; font-weight: 700; box-shadow: 0 0 14px rgba(34,211,238,.45); }
+    .title { color: #c084fc; font-size: 12.5px; margin-left: 8px; }
+    .canvas {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+    }
+    .frame {
+      width: min(920px, 88vw);
+      height: min(62vh, 520px);
+      border: 1px solid rgba(168,85,247,.55);
+      border-radius: 6px;
+      overflow: hidden;
+      box-shadow: 0 0 40px rgba(34,211,238,.14), 0 0 80px rgba(168,85,247,.16);
+    }
+    .frame svg { width: 100%; height: 100%; display: block; }
+    .bottombar {
+      height: 44px;
+      padding: 0 20px;
+      border-top: 1px solid rgba(168,85,247,.32);
+      background: rgba(7, 10, 22, 0.92);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: #67e8f9;
+    }
+    .scrubber { width: 220px; height: 4px; background: rgba(255,255,255,.12); border-radius: 2px; position: relative; }
+    .scrubber-fill { width: 58%; height: 100%; background: linear-gradient(90deg, #22d3ee, #a855f7); }
+    .scrubber-dot { position: absolute; left: 58%; top: 50%; transform: translate(-50%,-50%); width: 10px; height: 10px; background: #fff; box-shadow: 0 0 10px #22d3ee; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="group">
+      <button class="btn">OPEN</button>
+      <button class="btn">DIR</button>
+      <button class="btn">GRID</button>
+      <span class="title">render_final_v2.webp</span>
+    </div>
+    <div class="group">
+      <button class="btn">-</button>
+      <button class="btn active">FIT</button>
+      <button class="btn">+</button>
+      <button class="btn">1:1</button>
+      <button class="btn">CROP</button>
+      <button class="btn">MENU</button>
+    </div>
+  </header>
+  <main class="canvas">
+    <div class="frame">
+      <svg viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <linearGradient id="g3" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#0f172a"/>
+            <stop offset="50%" stop-color="#4c1d95"/>
+            <stop offset="100%" stop-color="#0891b2"/>
+          </linearGradient>
+        </defs>
+        <rect width="800" height="450" fill="url(#g3)"/>
+        <circle cx="400" cy="210" r="88" fill="#22d3ee" opacity="0.22"/>
+        <path d="M0 320 L800 320 L800 450 L0 450 Z" fill="#070712"/>
+        <path d="M0 350 L800 350 M0 385 L800 385 M0 420 L800 420" stroke="#a855f7" stroke-opacity="0.45" stroke-width="1"/>
+        <path d="M400 320 L100 450 M400 320 L250 450 M400 320 L400 450 M400 320 L550 450 M400 320 L700 450" stroke="#22d3ee" stroke-opacity="0.35" stroke-width="1"/>
+      </svg>
+    </div>
+  </main>
+  <footer class="bottombar">
+    <span>[042 / 317]</span>
+    <div class="scrubber"><div class="scrubber-fill"></div><div class="scrubber-dot"></div></div>
+    <span>ZOOM 100% | 2560x1440 | WEBP | CACHE 7/9</span>
+  </footer>
+</body>
+</html>
