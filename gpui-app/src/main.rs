@@ -801,6 +801,10 @@ impl RocaVisorGpui {
             .unwrap_or("—")
             .to_string();
 
+        let dims_txt = image::image_dimensions(path)
+            .map(|(w, h)| format!("{w} × {h} px"))
+            .unwrap_or_else(|_| "—".to_string());
+
         div()
             .absolute()
             .top(px(62.0))
@@ -855,6 +859,7 @@ impl RocaVisorGpui {
                     .gap_1()
                     .text_xs()
                     .child(Self::info_row("Índice", format!("{} / {}", self.current + 1, self.files.len()), p))
+                    .child(Self::info_row("Resolución", dims_txt, p))
                     .child(Self::info_row("Formato", ext_upper(path), p))
                     .child(Self::info_row("Tamaño", size_txt, p))
                     .child(Self::info_row("Carpeta", folder_txt, p))
@@ -1013,24 +1018,35 @@ impl RocaVisorGpui {
         div()
             .flex_1()
             .w_full()
+            .min_w_0()
+            .min_h_0()
             .bg(rgb(p.stage_bg))
             .overflow_hidden()
-            .p_6()
+            .p_8()
             .flex()
             .items_center()
             .justify_center()
             .when_some(current_path, |d, path| {
-                let image_el = img(path)
-                    .max_w(relative(z))
-                    .max_h(relative(z))
-                    .object_fit(ObjectFit::Contain);
+                let image_el = if (z - 1.0).abs() < 0.01 {
+                    img(path)
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .object_fit(ObjectFit::Contain)
+                } else {
+                    img(path)
+                        .w(relative(z))
+                        .h(relative(z))
+                        .object_fit(ObjectFit::Contain)
+                };
 
                 let frame = if let Some(mc) = mat_color {
                     div()
-                        .max_w_full()
-                        .max_h_full()
-                        .p(px(10.0))
-                        .rounded(px(6.0))
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .p(px(12.0))
+                        .rounded(px(8.0))
                         .bg(rgb(mc))
                         .shadow_lg()
                         .flex()
@@ -1038,10 +1054,11 @@ impl RocaVisorGpui {
                         .justify_center()
                         .child(image_el)
                 } else {
-                    // Sin borde: solo la imagen limpia (sin caja alrededor de PNG transparentes)
+                    // Sin borde: solo la imagen limpia centrada con aire en los 4 lados
                     div()
-                        .max_w_full()
-                        .max_h_full()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
                         .flex()
                         .items_center()
                         .justify_center()
