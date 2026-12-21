@@ -43,6 +43,7 @@ impl AssetSource for EmbeddedAssets {
             "icons/line.svg" => Some(include_bytes!("../assets/icons/line.svg")),
             "icons/arrow.svg" => Some(include_bytes!("../assets/icons/arrow.svg")),
             "icons/square.svg" => Some(include_bytes!("../assets/icons/square.svg")),
+            "icons/eraser.svg" => Some(include_bytes!("../assets/icons/eraser.svg")),
             "app-icon.png" => Some(include_bytes!("../../assets/rocavisor.png")),
             _ => None,
         };

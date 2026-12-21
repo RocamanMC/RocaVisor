@@ -38,9 +38,10 @@ use metadata::extract_metadata;
 use ocr::{spawn_ocr_index, OcrEvent, OcrIndex};
 use draw::{contain_rect, normalize_crop, CropAspect, DrawStroke, DrawTool};
 use ops::{
-    build_transformed_preview, copy_image_to_clipboard_ex, load_adjusted_rgba,
-    paste_image_from_clipboard, reveal_in_explorer, sample_cached_pixel, save_image_as_ex,
-    sort_files, transfer_file_to_dir, ImageAdjustments, SortMode,
+    copy_image_to_clipboard_ex, load_adjusted_rgba, load_preview_source_rgba,
+    paste_image_from_clipboard, render_preview_from_cache, reveal_in_explorer,
+    sample_cached_pixel, save_image_as_ex, sort_files, transfer_file_to_dir, ImageAdjustments,
+    SortMode,
 };
 use scanner::is_supported_image;
 use theme::{icon_btn, icon_label_btn, menu_row, pill_choice, svg_icon, toggle_row, Palette};
@@ -113,6 +114,8 @@ struct RocaVisorGpui {
     zoom_scale: f32,
     adj: ImageAdjustments,
     preview_path: Option<PathBuf>,
+    editor_src_cache: Option<image::RgbaImage>,
+    last_preview_at: Instant,
     editor_open: bool,
 
     // Comparador lado a lado (V)
@@ -152,6 +155,7 @@ struct RocaVisorGpui {
     crop_drag_start: Option<(f32, f32)>,
     crop_drag_mode: Option<CropDragMode>,
     crop_drag_orig: Option<(f32, f32, f32, f32)>,
+    crop_hover_mode: Option<CropDragMode>,
 
     // Pincel / formas rápidas (M)
     draw_mode: bool,
@@ -161,6 +165,7 @@ struct RocaVisorGpui {
     draw_strokes: Vec<DrawStroke>,
     draw_redo: Vec<DrawStroke>,
     draw_active: bool,
+    eraser_mode: bool,
     saved_drawings: HashMap<PathBuf, Vec<DrawStroke>>,
 
     // Cuentagotas de color (Q) con caché RGBA en RAM para 120 FPS instantáneos
@@ -201,6 +206,8 @@ impl RocaVisorGpui {
             zoom_scale: 1.0,
             adj: ImageAdjustments::default(),
             preview_path: None,
+            editor_src_cache: None,
+            last_preview_at: Instant::now() - Duration::from_secs(1),
             editor_open: false,
             compare_mode: false,
             compare_path: None,
@@ -228,6 +235,7 @@ impl RocaVisorGpui {
             crop_drag_start: None,
             crop_drag_mode: None,
             crop_drag_orig: None,
+            crop_hover_mode: None,
             draw_mode: false,
             draw_tool: DrawTool::Freehand,
             draw_color: 0xf84848,
@@ -235,6 +243,7 @@ impl RocaVisorGpui {
             draw_strokes: Vec::new(),
             draw_redo: Vec::new(),
             draw_active: false,
+            eraser_mode: false,
             saved_drawings: HashMap::new(),
             eyedropper_mode: false,
             eyedropper_cache: None,
@@ -323,6 +332,7 @@ impl RocaVisorGpui {
         }
         self.adj = ImageAdjustments::default();
         self.preview_path = None;
+        self.editor_src_cache = None;
         self.crop_rect = None;
         self.crop_drag_start = None;
         self.crop_drag_mode = None;
@@ -441,12 +451,18 @@ impl RocaVisorGpui {
             cx.notify();
             return;
         }
-        if let Some(path) = self.files.get(self.current) {
-            match build_transformed_preview(path, &self.adj) {
+        if self.editor_src_cache.is_none() {
+            if let Some(path) = self.files.get(self.current) {
+                self.editor_src_cache = load_preview_source_rgba(path, 960);
+            }
+        }
+        if let Some(ref src) = self.editor_src_cache {
+            match render_preview_from_cache(src, &self.adj) {
                 Ok(p) => self.preview_path = Some(p),
                 Err(e) => self.set_toast(e, cx),
             }
         }
+        self.last_preview_at = Instant::now();
         cx.notify();
     }
 
@@ -1008,12 +1024,12 @@ impl RocaVisorGpui {
                     )
                     .when(has_img, |d| {
                         d.child(
-                            icon_btn("btn-fliph", "icons/flip-h.svg", p, self.adj.flip_h).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.adj.flip_h = !this.adj.flip_h;
-                                    this.rebuild_preview(cx);
-                                }),
-                            ),
+                            icon_btn("btn-editor", "icons/sliders.svg", p, self.editor_open)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.editor_open = !this.editor_open;
+                                    this.settings_open = false;
+                                    cx.notify();
+                                })),
                         )
                         .child(
                             icon_btn("btn-rot", "icons/rotate.svg", p, (self.adj.rotation % 4) != 0)
@@ -2025,25 +2041,38 @@ impl RocaVisorGpui {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    // 5 iconos SVG nítidos: Lápiz, Línea, Flecha, Rectángulo y Cuentagotas
+                    // 6 iconos SVG nítidos: Lápiz, Línea, Flecha, Rectángulo, Goma y Cuentagotas
                     .children(tools.into_iter().enumerate().map(|(i, (icon, tool))| {
                         icon_btn(
                             ("dt", i),
                             icon,
                             p,
-                            !self.eyedropper_mode && self.draw_tool == tool,
+                            !self.eyedropper_mode && !self.eraser_mode && self.draw_tool == tool,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.draw_tool = tool;
                             this.eyedropper_mode = false;
+                            this.eraser_mode = false;
                             cx.notify();
                         }))
                     }))
+                    .child(
+                        icon_btn("dt-eraser", "icons/eraser.svg", p, self.eraser_mode).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.eraser_mode = !this.eraser_mode;
+                                if this.eraser_mode {
+                                    this.eyedropper_mode = false;
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
                     .child(
                         icon_btn("dt-eye", "icons/eyedropper.svg", p, self.eyedropper_mode)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.eyedropper_mode = !this.eyedropper_mode;
                                 if this.eyedropper_mode {
+                                    this.eraser_mode = false;
                                     this.ensure_eyedropper_cache();
                                 }
                                 cx.notify();
@@ -2349,24 +2378,24 @@ impl RocaVisorGpui {
             .border_1()
             .border_color(rgb(p.border))
             .shadow_lg()
+            .cursor_grab()
             .flex()
             .flex_col()
             .gap_2()
             .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                    this.panel_drag = Some((PanelDrag::InfoMove, ev.position, this.info_pos));
+                }),
+            )
             .child(
                 div()
                     .id("info-drag-hdr")
-                    .cursor_grab()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
-                            this.panel_drag = Some((PanelDrag::InfoMove, ev.position, this.info_pos));
-                        }),
-                    )
                     .child(
                         div()
                             .text_sm()
@@ -2491,7 +2520,8 @@ impl RocaVisorGpui {
                     .justify_end()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
                             this.panel_drag = Some((PanelDrag::InfoResize, ev.position, this.info_size));
                         }),
                     )
@@ -2775,7 +2805,32 @@ impl RocaVisorGpui {
         let crop_snapshot = if self.crop_mode { self.crop_rect } else { None };
         let img_dims = self.current_img_dims;
         let accent_col = p.accent;
-        let show_overlay = (self.crop_mode || self.draw_mode) && !self.compare_mode;
+        let show_overlay = (self.crop_mode || self.draw_mode || mat_color.is_some()) && !self.compare_mode;
+
+        let active_cursor = if self.eyedropper_mode || self.draw_mode || self.eraser_mode {
+            CursorStyle::Crosshair
+        } else if self.crop_mode {
+            match self.crop_drag_mode.or(self.crop_hover_mode) {
+                Some(CropDragMode::Left | CropDragMode::Right) => CursorStyle::ResizeLeftRight,
+                Some(CropDragMode::Top | CropDragMode::Bottom) => CursorStyle::ResizeUpDown,
+                Some(CropDragMode::TopLeft | CropDragMode::BottomRight) => {
+                    CursorStyle::ResizeUpLeftDownRight
+                }
+                Some(CropDragMode::TopRight | CropDragMode::BottomLeft) => {
+                    CursorStyle::ResizeUpRightDownLeft
+                }
+                Some(CropDragMode::Move) => {
+                    if self.crop_drag_mode.is_some() {
+                        CursorStyle::ClosedHand
+                    } else {
+                        CursorStyle::OpenHand
+                    }
+                }
+                _ => CursorStyle::Crosshair,
+            }
+        } else {
+            CursorStyle::Arrow
+        };
 
         div()
             .id("stage-canvas")
@@ -2785,6 +2840,7 @@ impl RocaVisorGpui {
             .min_w_0()
             .min_h_0()
             .bg(rgb(self.canvas_bg_hex(p)))
+            .cursor(active_cursor)
             .overflow_hidden()
             .p_8()
             .flex()
@@ -2824,6 +2880,23 @@ impl RocaVisorGpui {
                             this.crop_rect = Some((uv.0, uv.1, uv.0, uv.1));
                         }
                         cx.notify();
+                    }
+                } else if this.draw_mode && this.eraser_mode {
+                    if let Some(uv) = this.pos_to_uv(ev.position) {
+                        this.draw_active = true;
+                        let tol = (this.draw_thickness * 0.004).max(0.025);
+                        if let Some(pos) = this.draw_strokes.iter().rposition(|st| {
+                            st.points.iter().any(|p| {
+                                let dx = p.0 - uv.0;
+                                let dy = p.1 - uv.1;
+                                (dx * dx + dy * dy).sqrt() <= tol
+                            })
+                        }) {
+                            let removed = this.draw_strokes.remove(pos);
+                            this.draw_redo.push(removed);
+                            this.save_current_strokes();
+                            cx.notify();
+                        }
                     }
                 } else if this.draw_mode {
                     if let Some(uv) = this.pos_to_uv(ev.position) {
@@ -2906,6 +2979,33 @@ impl RocaVisorGpui {
                             }
                         }
                         cx.notify();
+                    }
+                } else if this.crop_mode && this.crop_drag_mode.is_none() {
+                    if let (Some(cr), Some(uv)) = (this.crop_rect, this.pos_to_uv(ev.position)) {
+                        let hm = Self::hit_test_crop_handle(cr, uv, 0.035, 0.035);
+                        if this.crop_hover_mode != Some(hm) {
+                            this.crop_hover_mode = Some(hm);
+                            cx.notify();
+                        }
+                    } else if this.crop_hover_mode.is_some() {
+                        this.crop_hover_mode = None;
+                        cx.notify();
+                    }
+                } else if this.draw_active && this.eraser_mode {
+                    if let Some(uv) = this.pos_to_uv(ev.position) {
+                        let tol = (this.draw_thickness * 0.004).max(0.025);
+                        if let Some(pos) = this.draw_strokes.iter().rposition(|st| {
+                            st.points.iter().any(|p| {
+                                let dx = p.0 - uv.0;
+                                let dy = p.1 - uv.1;
+                                (dx * dx + dy * dy).sqrt() <= tol
+                            })
+                        }) {
+                            let removed = this.draw_strokes.remove(pos);
+                            this.draw_redo.push(removed);
+                            this.save_current_strokes();
+                            cx.notify();
+                        }
                     }
                 } else if this.draw_active {
                     if let (Some(uv), Some(last)) = (this.pos_to_uv(ev.position), this.draw_strokes.last_mut()) {
@@ -3017,29 +3117,14 @@ impl RocaVisorGpui {
                             .object_fit(ObjectFit::Contain)
                     };
 
-                    let frame = if let Some(mc) = mat_color {
-                        div()
-                            .size_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .p(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(mc))
-                            .shadow_lg()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(image_el)
-                    } else {
-                        div()
-                            .size_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(image_el)
-                    };
+                    let frame = div()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(image_el);
                     d.child(frame)
                 })
             })
@@ -3068,6 +3153,20 @@ impl RocaVisorGpui {
                         let ix = f32::from(bounds.origin.x) + pad + rx;
                         let iy = f32::from(bounds.origin.y) + pad + ry;
                         let to_pt = |uv: (f32, f32)| point(px(ix + uv.0 * rw), px(iy + uv.1 * rh));
+
+                        // Borde editorial opcional pegado estrictamente a la foto (nunca tapa el fondo marrón)
+                        if let Some(mc) = mat_color {
+                            let bw = 6.0_f32;
+                            let mut bp = PathBuilder::stroke(px(bw));
+                            bp.move_to(point(px(ix - bw * 0.5), px(iy - bw * 0.5)));
+                            bp.line_to(point(px(ix + rw + bw * 0.5), px(iy - bw * 0.5)));
+                            bp.line_to(point(px(ix + rw + bw * 0.5), px(iy + rh + bw * 0.5)));
+                            bp.line_to(point(px(ix - bw * 0.5), px(iy + rh + bw * 0.5)));
+                            bp.line_to(point(px(ix - bw * 0.5), px(iy - bw * 0.5)));
+                            if let Ok(path) = bp.build() {
+                                window.paint_path(path, rgb(mc));
+                            }
+                        }
 
                         for st in &strokes_snapshot {
                             let col = rgb(st.color);
@@ -3544,6 +3643,11 @@ impl Render for RocaVisorGpui {
                                     'b' => this.adj.brightness = nv,
                                     'c' => this.adj.contrast = nv,
                                     _ => this.adj.saturation = nv,
+                                }
+                                // Vista previa en tiempo real (cacheada en RAM, throttled ~45 ms)
+                                if this.last_preview_at.elapsed() >= Duration::from_millis(45) {
+                                    this.rebuild_preview(cx);
+                                    return;
                                 }
                             }
                         }

@@ -103,6 +103,40 @@ pub fn temp_dir() -> PathBuf {
     dir
 }
 
+pub fn load_preview_source_rgba(path: &Path, max_dim: u32) -> Option<RgbaImage> {
+    let dyn_img = image::open(path).ok()?;
+    let w = dyn_img.width();
+    let h = dyn_img.height();
+    let resized = if w > max_dim || h > max_dim {
+        dyn_img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+    } else {
+        dyn_img
+    };
+    Some(resized.to_rgba8())
+}
+
+pub fn render_preview_from_cache(src: &RgbaImage, adj: &ImageAdjustments) -> Result<PathBuf, String> {
+    let out = adj.apply_to_rgba(src.clone());
+    // Un solo archivo fijo reutilizado (sin llenar %TEMP% ni re-decodificar desde disco)
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let dir = temp_dir();
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("live_prev_") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+    let out_path = dir.join(format!("live_prev_{stamp}.png"));
+    out.save(&out_path)
+        .map_err(|e| format!("Error vista previa: {e}"))?;
+    Ok(out_path)
+}
+
 pub fn build_transformed_preview(path: &Path, adj: &ImageAdjustments) -> Result<PathBuf, String> {
     if adj.is_identity() {
         return Ok(path.to_path_buf());
