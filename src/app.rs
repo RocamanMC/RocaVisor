@@ -16,6 +16,7 @@ use crate::config::{AppConfig, CanvasBg, EditorialBorder, UiTheme, WheelMode};
 use crate::image_ops::{sort_files, transfer_file_to_dir, ImageAdjustments, SortMode};
 use crate::loader::{CacheEntry, ImageData, ImageLoader, LoadedImage, PRELOAD_RADIUS};
 use crate::metadata::extract_metadata;
+use crate::ocr::{spawn_ocr_index, OcrEvent, OcrIndex};
 use crate::scanner::{spawn_folder_scan, ScanResult};
 use crate::thumbnails::ThumbnailManager;
 
@@ -260,6 +261,11 @@ pub struct RocaVisorApp {
     delete_confirm_open: bool,
     dont_ask_delete_again: bool,
 
+    // Índice OCR local (0 MB de modelos; proceso aparte de Windows)
+    ocr_index: OcrIndex,
+    ocr_rx: Option<Receiver<OcrEvent>>,
+    ocr_status: Option<String>,
+
     // Estado de UI
     fullscreen: bool,
     toast: Option<(String, Instant)>,
@@ -344,6 +350,9 @@ impl RocaVisorApp {
             jump_input_focus: false,
             delete_confirm_open: false,
             dont_ask_delete_again: false,
+            ocr_index: OcrIndex::load(),
+            ocr_rx: None,
+            ocr_status: None,
             fullscreen: false,
             toast: None,
             last_window_title: String::new(),
@@ -395,6 +404,58 @@ impl RocaVisorApp {
         let id = self.scan_id_counter;
         self.scan_rx = Some(spawn_folder_scan(folder, target_file, id));
         self.scanning = true;
+    }
+
+    fn start_ocr_indexing(&mut self) {
+        if self.ocr_rx.is_some() {
+            self.set_toast("El indexado OCR ya está en marcha");
+            return;
+        }
+        let Some(folder) = self.current_folder.clone() else {
+            self.set_toast("Abre primero una carpeta de imágenes");
+            return;
+        };
+        self.ocr_rx = Some(spawn_ocr_index(folder));
+        self.ocr_status = Some("OCR iniciando...".to_string());
+        self.set_toast("Indexando texto en segundo plano (proceso aparte)...");
+    }
+
+    fn poll_ocr(&mut self, ctx: &egui::Context) {
+        let events: Vec<OcrEvent> = {
+            let Some(ref rx) = self.ocr_rx else {
+                return;
+            };
+            let mut buf = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                buf.push(ev);
+            }
+            buf
+        };
+        let mut finished = false;
+        for ev in events {
+            match ev {
+                OcrEvent::Progress(done, total) => {
+                    self.ocr_status = Some(format!("OCR {done}/{total}"));
+                }
+                OcrEvent::Done(summary) => {
+                    self.ocr_index = OcrIndex::load();
+                    self.ocr_status = None;
+                    self.set_toast(format!("{summary} ({} con texto)", self.ocr_index.count()));
+                    finished = true;
+                }
+                OcrEvent::Error(err) => {
+                    self.ocr_status = None;
+                    self.set_toast(err);
+                    finished = true;
+                }
+            }
+        }
+        if finished {
+            self.ocr_rx = None;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
     }
 
     fn poll_scan(&mut self, ctx: &egui::Context) {
@@ -2701,6 +2762,26 @@ impl RocaVisorApp {
                                     self.editor_open = !self.editor_open;
                                     ui.close_menu();
                                 }
+                                let ocr_label = if let Some(ref st) = self.ocr_status {
+                                    st.clone()
+                                } else {
+                                    format!("Indexar texto OCR ({})", self.ocr_index.count())
+                                };
+                                if Self::theme_btn(
+                                    ui,
+                                    p,
+                                    &ocr_label,
+                                    self.ocr_rx.is_some(),
+                                    self.current_folder.is_some() && self.ocr_rx.is_none(),
+                                )
+                                .on_hover_text(
+                                    "Lee el texto de las capturas con Windows OCR (0 MB extra, proceso aparte)",
+                                )
+                                .clicked()
+                                {
+                                    self.start_ocr_indexing();
+                                    ui.close_menu();
+                                }
                                 ui.add_space(2.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -3269,11 +3350,29 @@ impl RocaVisorApp {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new("Buscar:").size(13.0).color(TEXT_MUTED));
             let search = egui::TextEdit::singleline(&mut self.gallery_search)
-                .desired_width(220.0)
-                .hint_text("Nombre de archivo...");
+                .desired_width(230.0)
+                .hint_text("Nombre o texto (OCR)...");
             ui.add(search);
             if !self.gallery_search.is_empty() && Self::theme_btn(ui, p, "Limpiar", false, true).clicked() {
                 self.gallery_search.clear();
+            }
+
+            ui.add_space(10.0);
+            let ocr_btn_label = self
+                .ocr_status
+                .as_deref()
+                .unwrap_or("Indexar OCR");
+            if Self::theme_btn(
+                ui,
+                p,
+                ocr_btn_label,
+                self.ocr_rx.is_some(),
+                self.current_folder.is_some() && self.ocr_rx.is_none(),
+            )
+            .on_hover_text("Indexar texto dentro de las imágenes (Windows OCR, 0 MB extra)")
+            .clicked()
+            {
+                self.start_ocr_indexing();
             }
 
             ui.add_space(14.0);
@@ -3306,6 +3405,7 @@ impl RocaVisorApp {
                     true
                 } else {
                     file_name_str(path).to_lowercase().contains(&query)
+                        || self.ocr_index.matches(path, &query)
                 }
             })
             .map(|(i, _)| i)
@@ -4493,6 +4593,7 @@ impl eframe::App for RocaVisorApp {
 
         self.handle_dropped_files(ctx);
         self.poll_scan(ctx);
+        self.poll_ocr(ctx);
         self.thumbs.poll_ready();
         self.sync_displayed_from_cache(ctx);
         self.sync_metadata_if_needed();

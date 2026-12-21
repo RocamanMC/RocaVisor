@@ -6,6 +6,7 @@ mod image_ops;
 mod loader;
 mod metadata;
 mod natural_sort;
+mod ocr;
 mod scanner;
 mod thumbnails;
 mod wic;
