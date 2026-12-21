@@ -20,10 +20,11 @@ mod ocr;
 mod scanner;
 
 mod assets;
+mod draw;
 mod ops;
 mod theme;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
@@ -35,10 +36,11 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use metadata::extract_metadata;
 use ocr::{spawn_ocr_index, OcrEvent, OcrIndex};
+use draw::{contain_rect, normalize_crop, CropAspect, DrawStroke, DrawTool};
 use ops::{
-    build_transformed_preview, copy_image_to_clipboard, paste_image_from_clipboard,
-    reveal_in_explorer, save_image_as, sort_files, transfer_file_to_dir, ImageAdjustments,
-    SortMode,
+    build_transformed_preview, copy_image_to_clipboard_ex, paste_image_from_clipboard,
+    reveal_in_explorer, sample_pixel_rgb, save_image_as_ex, sort_files, transfer_file_to_dir,
+    ImageAdjustments, SortMode,
 };
 use scanner::is_supported_image;
 use theme::{icon_btn, icon_label_btn, menu_row, pill_choice, svg_icon, toggle_row, Palette};
@@ -118,6 +120,32 @@ struct RocaVisorGpui {
     slideshow_active: bool,
     toast: Option<(String, Instant)>,
     fullscreen: bool,
+
+    // Recorte interactivo (K)
+    crop_mode: bool,
+    crop_aspect: CropAspect,
+    crop_rect: Option<(f32, f32, f32, f32)>,
+    crop_undo: Vec<Option<(f32, f32, f32, f32)>>,
+    crop_drag_start: Option<(f32, f32)>,
+
+    // Pincel / formas rápidas (M)
+    draw_mode: bool,
+    draw_tool: DrawTool,
+    draw_color: u32,
+    draw_thickness: f32,
+    draw_strokes: Vec<DrawStroke>,
+    draw_redo: Vec<DrawStroke>,
+    draw_active: bool,
+    saved_drawings: HashMap<PathBuf, Vec<DrawStroke>>,
+
+    // Cuentagotas de color (Q)
+    eyedropper_mode: bool,
+    hovered_color: Option<(u8, u8, u8, Point<Pixels>)>,
+
+    // Dimensiones del lienzo actual (para mapear ratón -> imagen [0..1])
+    last_stage_origin: Point<Pixels>,
+    last_stage_size: Size<Pixels>,
+    current_img_dims: (u32, u32),
 }
 
 impl RocaVisorGpui {
@@ -157,6 +185,24 @@ impl RocaVisorGpui {
             slideshow_active: false,
             toast: None,
             fullscreen: false,
+            crop_mode: false,
+            crop_aspect: CropAspect::Free,
+            crop_rect: None,
+            crop_undo: Vec::new(),
+            crop_drag_start: None,
+            draw_mode: false,
+            draw_tool: DrawTool::Freehand,
+            draw_color: 0xf84848,
+            draw_thickness: 5.0,
+            draw_strokes: Vec::new(),
+            draw_redo: Vec::new(),
+            draw_active: false,
+            saved_drawings: HashMap::new(),
+            eyedropper_mode: false,
+            hovered_color: None,
+            last_stage_origin: point(px(0.0), px(52.0)),
+            last_stage_size: size(px(1200.0), px(640.0)),
+            current_img_dims: (1, 1),
         };
         if let Some(p) = initial {
             app.load_path(p);
@@ -230,6 +276,73 @@ impl RocaVisorGpui {
         }
         self.adj = ImageAdjustments::default();
         self.preview_path = None;
+        self.crop_rect = None;
+        self.crop_drag_start = None;
+        self.hovered_color = None;
+        if let Some(p) = self.files.get(self.current) {
+            self.current_img_dims = image::image_dimensions(p).unwrap_or((1, 1));
+            self.draw_strokes = self.saved_drawings.get(p).cloned().unwrap_or_default();
+        } else {
+            self.draw_strokes.clear();
+        }
+        self.draw_redo.clear();
+        self.draw_active = false;
+    }
+
+    fn save_current_strokes(&mut self) {
+        if let Some(p) = self.files.get(self.current).cloned() {
+            if self.draw_strokes.is_empty() {
+                self.saved_drawings.remove(&p);
+            } else {
+                self.saved_drawings.insert(p, self.draw_strokes.clone());
+            }
+        }
+    }
+
+    fn pos_to_uv(&self, pos: Point<Pixels>) -> Option<(f32, f32)> {
+        let pad = 32.0_f32; // p_8 en render_stage
+        let ox = f32::from(self.last_stage_origin.x) + pad;
+        let oy = f32::from(self.last_stage_origin.y) + pad;
+        let cw = (f32::from(self.last_stage_size.width) - pad * 2.0).max(1.0);
+        let ch = (f32::from(self.last_stage_size.height) - pad * 2.0).max(1.0);
+        let (rx, ry, rw, rh) = contain_rect(
+            cw,
+            ch,
+            self.current_img_dims.0 as f32,
+            self.current_img_dims.1 as f32,
+        );
+        let lx = f32::from(pos.x) - (ox + rx);
+        let ly = f32::from(pos.y) - (oy + ry);
+        let u = (lx / rw.max(1.0)).clamp(0.0, 1.0);
+        let v = (ly / rh.max(1.0)).clamp(0.0, 1.0);
+        Some((u, v))
+    }
+
+    fn undo_last(&mut self, cx: &mut Context<Self>) {
+        if self.draw_mode {
+            if let Some(st) = self.draw_strokes.pop() {
+                self.draw_redo.push(st);
+                self.save_current_strokes();
+                self.set_toast("Trazo deshecho", cx);
+            }
+        } else if self.crop_mode {
+            if let Some(prev) = self.crop_undo.pop() {
+                self.crop_rect = prev;
+                self.set_toast("Recorte deshecho", cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn redo_last(&mut self, cx: &mut Context<Self>) {
+        if self.draw_mode {
+            if let Some(st) = self.draw_redo.pop() {
+                self.draw_strokes.push(st);
+                self.save_current_strokes();
+                self.set_toast("Trazo rehecho", cx);
+            }
+        }
+        cx.notify();
     }
 
     fn sync_metadata(&mut self) {
@@ -294,6 +407,7 @@ impl RocaVisorGpui {
         if self.files.is_empty() {
             return;
         }
+        self.save_current_strokes();
         let len = self.files.len() as isize;
         self.current = (self.current as isize + delta).rem_euclid(len) as usize;
         self.reset_image_state();
@@ -358,7 +472,13 @@ impl RocaVisorGpui {
 
     fn copy_current_image(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.files.get(self.current).cloned() {
-            match copy_image_to_clipboard(&path, &self.adj) {
+            let st = if self.draw_mode && !self.draw_strokes.is_empty() {
+                Some(self.draw_strokes.as_slice())
+            } else {
+                None
+            };
+            let cr = if self.crop_mode { self.crop_rect } else { None };
+            match copy_image_to_clipboard_ex(&path, &self.adj, st, cr) {
                 Ok(()) => self.set_toast("Imagen copiada al portapapeles", cx),
                 Err(e) => self.set_toast(e, cx),
             }
@@ -377,7 +497,13 @@ impl RocaVisorGpui {
 
     fn save_current_as(&mut self, cx: &mut Context<Self>) {
         if let Some(path) = self.files.get(self.current).cloned() {
-            match save_image_as(&path, &self.adj) {
+            let st = if self.draw_mode && !self.draw_strokes.is_empty() {
+                Some(self.draw_strokes.as_slice())
+            } else {
+                None
+            };
+            let cr = if self.crop_mode { self.crop_rect } else { None };
+            match save_image_as_ex(&path, &self.adj, st, cr) {
                 Ok(Some(dst)) => self.set_toast(format!("Guardado: {}", file_name_str(&dst)), cx),
                 Ok(None) => {}
                 Err(e) => self.set_toast(e, cx),
@@ -816,6 +942,43 @@ impl RocaVisorGpui {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.adj.rotation = (this.adj.rotation + 1) % 4;
                                     this.rebuild_preview(cx);
+                                })),
+                        )
+                        .child(
+                            icon_btn("btn-crop", "icons/crop.svg", p, self.crop_mode).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.crop_mode = !this.crop_mode;
+                                    if this.crop_mode {
+                                        this.draw_mode = false;
+                                        this.eyedropper_mode = false;
+                                        this.compare_mode = false;
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_btn("btn-draw", "icons/pencil.svg", p, self.draw_mode).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.draw_mode = !this.draw_mode;
+                                    if this.draw_mode {
+                                        this.crop_mode = false;
+                                        this.eyedropper_mode = false;
+                                        this.compare_mode = false;
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_btn("btn-eye", "icons/eyedropper.svg", p, self.eyedropper_mode)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.eyedropper_mode = !this.eyedropper_mode;
+                                    if this.eyedropper_mode {
+                                        this.crop_mode = false;
+                                        this.compare_mode = false;
+                                    }
+                                    cx.notify();
                                 })),
                         )
                     })
@@ -1337,6 +1500,35 @@ impl RocaVisorGpui {
                                 })),
                         )
                         .child(
+                            menu_row("cm-crop", "icons/crop.svg", "Recortar imagen", "K", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.crop_mode = !this.crop_mode;
+                                    this.draw_mode = false;
+                                    this.eyedropper_mode = false;
+                                    this.context_menu_pos = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-draw", "icons/pencil.svg", "Pincel / formas", "M", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.draw_mode = !this.draw_mode;
+                                    this.crop_mode = false;
+                                    this.eyedropper_mode = false;
+                                    this.context_menu_pos = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-eye", "icons/eyedropper.svg", "Cuentagotas de color", "Q", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.eyedropper_mode = !this.eyedropper_mode;
+                                    this.crop_mode = false;
+                                    this.context_menu_pos = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             menu_row("cm-cmp", "icons/compare.svg", "Comparar con otra foto...", "V", p, false)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.start_compare_picker(cx);
@@ -1582,6 +1774,232 @@ impl RocaVisorGpui {
                         ),
                     ),
             )
+    }
+
+    fn render_crop_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let aspects = [
+            CropAspect::Free,
+            CropAspect::R1x1,
+            CropAspect::R16x9,
+            CropAspect::R4x3,
+            CropAspect::R9x16,
+        ];
+        div()
+            .absolute()
+            .top(px(62.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(12.0))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .children(aspects.into_iter().enumerate().map(|(i, asp)| {
+                        pill_choice(("asp", i), asp.label(), p, self.crop_aspect == asp).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.crop_aspect = asp;
+                                cx.notify();
+                            }),
+                        )
+                    }))
+                    .child(div().w(px(1.0)).h(px(20.0)).mx_1().bg(rgb(p.border)))
+                    .child(
+                        icon_btn("crop-undo", "icons/undo.svg", p, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.undo_last(cx))),
+                    )
+                    .child(
+                        pill_choice("crop-copy", "Copiar", p, true)
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_current_image(cx))),
+                    )
+                    .child(
+                        pill_choice("crop-save", "Guardar", p, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_current_as(cx))),
+                    )
+                    .child(
+                        pill_choice("crop-close", "Cerrar", p, false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.crop_mode = false;
+                                this.crop_rect = None;
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+    }
+
+    fn render_draw_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let tools = [
+            ("Lápiz", DrawTool::Freehand),
+            ("Línea", DrawTool::Line),
+            ("Flecha", DrawTool::Arrow),
+            ("Rect.", DrawTool::Rect),
+        ];
+        let colors: [u32; 8] = [
+            0xf84848, 0xfb923c, 0xfacc15, 0x4ade80, 0x38bdf8, 0xc084fc, 0xf8fafc, 0x121216,
+        ];
+        let thicknesses: [f32; 5] = [2.0, 5.0, 10.0, 18.0, 28.0];
+
+        div()
+            .absolute()
+            .top(px(62.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(12.0))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .children(tools.into_iter().enumerate().map(|(i, (lbl, tool))| {
+                        pill_choice(
+                            ("dt", i),
+                            lbl,
+                            p,
+                            !self.eyedropper_mode && self.draw_tool == tool,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.draw_tool = tool;
+                            this.eyedropper_mode = false;
+                            cx.notify();
+                        }))
+                    }))
+                    .child(
+                        icon_btn("dt-eye", "icons/eyedropper.svg", p, self.eyedropper_mode)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.eyedropper_mode = !this.eyedropper_mode;
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(p.border)))
+                    .children(colors.into_iter().enumerate().map(|(i, c)| {
+                        let sel = self.draw_color == c;
+                        div()
+                            .id(("dc", i))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(c))
+                            .border_2()
+                            .border_color(rgb(if sel { p.accent } else { p.border }))
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.draw_color = c;
+                                cx.notify();
+                            }))
+                    }))
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(p.border)))
+                    .children(thicknesses.into_iter().enumerate().map(|(i, th)| {
+                        let sel = (self.draw_thickness - th).abs() < 0.1;
+                        pill_choice(("dth", i), format!("{th:.0}"), p, sel).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.draw_thickness = th;
+                                cx.notify();
+                            },
+                        ))
+                    }))
+                    .child(div().w(px(1.0)).h(px(20.0)).bg(rgb(p.border)))
+                    .child(
+                        icon_btn("dr-undo", "icons/undo.svg", p, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.undo_last(cx))),
+                    )
+                    .child(
+                        icon_btn("dr-redo", "icons/redo.svg", p, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.redo_last(cx))),
+                    )
+                    .child(
+                        icon_btn("dr-clear", "icons/trash.svg", p, false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.draw_strokes.clear();
+                                this.draw_redo.clear();
+                                this.save_current_strokes();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        pill_choice("dr-copy", "Copiar", p, true)
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_current_image(cx))),
+                    )
+                    .child(
+                        pill_choice("dr-save", "Guardar", p, false)
+                            .on_click(cx.listener(|this, _, _, cx| this.save_current_as(cx))),
+                    )
+                    .child(
+                        pill_choice("dr-close", "Cerrar", p, false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.draw_mode = false;
+                                this.draw_active = false;
+                                this.save_current_strokes();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+    }
+
+    fn render_eyedropper_badge(&self, p: Palette) -> impl IntoElement {
+        let Some((r, g, b, pos)) = self.hovered_color else {
+            return div().into_any_element();
+        };
+        let hex_num = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        let hex_str = format!("#{r:02X}{g:02X}{b:02X}");
+        let rgb_str = format!("rgb({r}, {g}, {b})");
+        div()
+            .absolute()
+            .left(pos.x + px(18.0))
+            .top(pos.y + px(18.0))
+            .p_2()
+            .rounded(px(10.0))
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.border))
+            .shadow_lg()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2p5()
+            .child(
+                div()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(6.0))
+                    .bg(rgb(hex_num))
+                    .border_1()
+                    .border_color(rgb(p.border)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(p.text))
+                            .child(hex_str),
+                    )
+                    .child(div().text_xs().text_color(rgb(p.muted)).child(rgb_str)),
+            )
+            .into_any_element()
     }
 
     fn render_compare_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2047,8 +2465,19 @@ impl RocaVisorGpui {
         };
         let z = self.zoom_scale;
 
+        let strokes_snapshot = if self.draw_mode {
+            self.draw_strokes.clone()
+        } else {
+            Vec::new()
+        };
+        let crop_snapshot = if self.crop_mode { self.crop_rect } else { None };
+        let img_dims = self.current_img_dims;
+        let accent_col = p.accent;
+        let show_overlay = (self.crop_mode || self.draw_mode) && !self.compare_mode;
+
         div()
             .id("stage-canvas")
+            .relative()
             .flex_1()
             .w_full()
             .min_w_0()
@@ -2063,6 +2492,96 @@ impl RocaVisorGpui {
                 this.context_menu_pos = Some(ev.position);
                 this.settings_open = false;
                 cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                if this.eyedropper_mode {
+                    if let (Some(uv), Some(path)) = (this.pos_to_uv(ev.position), this.files.get(this.current).cloned()) {
+                        if let Some((r, g, b)) = sample_pixel_rgb(&path, &this.adj, uv.0, uv.1) {
+                            let hex = format!("#{r:02X}{g:02X}{b:02X}");
+                            this.draw_color = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                            cx.write_to_clipboard(ClipboardItem::new_string(hex.clone()));
+                            this.set_toast(format!("Color copiado: {hex}"), cx);
+                            this.eyedropper_mode = false;
+                            this.hovered_color = None;
+                        }
+                    }
+                    return;
+                }
+                if this.crop_mode {
+                    if let Some(uv) = this.pos_to_uv(ev.position) {
+                        this.crop_undo.push(this.crop_rect);
+                        this.crop_drag_start = Some(uv);
+                        this.crop_rect = Some((uv.0, uv.1, uv.0, uv.1));
+                        cx.notify();
+                    }
+                } else if this.draw_mode {
+                    if let Some(uv) = this.pos_to_uv(ev.position) {
+                        this.draw_active = true;
+                        this.draw_redo.clear();
+                        let pts = if this.draw_tool == DrawTool::Freehand {
+                            vec![uv]
+                        } else {
+                            vec![uv, uv]
+                        };
+                        this.draw_strokes.push(DrawStroke {
+                            kind: this.draw_tool,
+                            color: this.draw_color,
+                            thickness: this.draw_thickness,
+                            points: pts,
+                        });
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.eyedropper_mode {
+                    if let (Some(uv), Some(path)) = (this.pos_to_uv(ev.position), this.files.get(this.current).cloned()) {
+                        if let Some((r, g, b)) = sample_pixel_rgb(&path, &this.adj, uv.0, uv.1) {
+                            this.hovered_color = Some((r, g, b, ev.position));
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                if let Some(start) = this.crop_drag_start {
+                    if let Some(uv) = this.pos_to_uv(ev.position) {
+                        let cr = normalize_crop(
+                            start,
+                            uv,
+                            this.crop_aspect,
+                            this.current_img_dims.0 as f32,
+                            this.current_img_dims.1 as f32,
+                        );
+                        this.crop_rect = Some(cr);
+                        cx.notify();
+                    }
+                } else if this.draw_active {
+                    if let (Some(uv), Some(last)) = (this.pos_to_uv(ev.position), this.draw_strokes.last_mut()) {
+                        if last.kind == DrawTool::Freehand {
+                            last.points.push(uv);
+                        } else if last.points.len() >= 2 {
+                            let idx = last.points.len() - 1;
+                            last.points[idx] = uv;
+                        }
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.crop_drag_start.is_some() {
+                    this.crop_drag_start = None;
+                    if let Some((u0, v0, u1, v1)) = this.crop_rect {
+                        if (u1 - u0).abs() < 0.01 || (v1 - v0).abs() < 0.01 {
+                            this.crop_rect = None;
+                        }
+                    }
+                    cx.notify();
+                }
+                if this.draw_active {
+                    this.draw_active = false;
+                    this.save_current_strokes();
+                    cx.notify();
+                }
             }))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let dy = match ev.delta {
@@ -2170,6 +2689,136 @@ impl RocaVisorGpui {
                     d.child(frame)
                 })
             })
+            // Capa de recorte y trazos SIEMPRE encima de la imagen
+            .child(
+                canvas(
+                    {
+                        let view = cx.entity().clone();
+                        move |bounds, _window, cx| {
+                            let _ = view.update(cx, |this, _| {
+                                this.last_stage_origin = bounds.origin;
+                                this.last_stage_size = bounds.size;
+                            });
+                            bounds
+                        }
+                    },
+                    move |bounds, _, window, _cx| {
+                        if !show_overlay {
+                            return;
+                        }
+                        let pad = 32.0_f32;
+                        let cw = (f32::from(bounds.size.width) - pad * 2.0).max(1.0);
+                        let ch = (f32::from(bounds.size.height) - pad * 2.0).max(1.0);
+                        let (rx, ry, rw, rh) =
+                            contain_rect(cw, ch, img_dims.0 as f32, img_dims.1 as f32);
+                        let ix = f32::from(bounds.origin.x) + pad + rx;
+                        let iy = f32::from(bounds.origin.y) + pad + ry;
+                        let to_pt = |uv: (f32, f32)| point(px(ix + uv.0 * rw), px(iy + uv.1 * rh));
+
+                        for st in &strokes_snapshot {
+                            let col = rgb(st.color);
+                            let sw = px(st.thickness.max(1.5));
+                            match st.kind {
+                                DrawTool::Freehand => {
+                                    if st.points.len() >= 2 {
+                                        let mut pb = PathBuilder::stroke(sw);
+                                        pb.move_to(to_pt(st.points[0]));
+                                        for pt in &st.points[1..] {
+                                            pb.line_to(to_pt(*pt));
+                                        }
+                                        if let Ok(path) = pb.build() {
+                                            window.paint_path(path, col);
+                                        }
+                                    }
+                                }
+                                DrawTool::Line => {
+                                    if st.points.len() >= 2 {
+                                        let mut pb = PathBuilder::stroke(sw);
+                                        pb.move_to(to_pt(st.points[0]));
+                                        pb.line_to(to_pt(*st.points.last().unwrap()));
+                                        if let Ok(path) = pb.build() {
+                                            window.paint_path(path, col);
+                                        }
+                                    }
+                                }
+                                DrawTool::Arrow => {
+                                    if st.points.len() >= 2 {
+                                        let a = to_pt(st.points[0]);
+                                        let b = to_pt(*st.points.last().unwrap());
+                                        let mut pb = PathBuilder::stroke(sw);
+                                        pb.move_to(a);
+                                        pb.line_to(b);
+                                        let dx = f32::from(b.x) - f32::from(a.x);
+                                        let dy = f32::from(b.y) - f32::from(a.y);
+                                        let len = (dx * dx + dy * dy).sqrt();
+                                        if len > 4.0 {
+                                            let ux = dx / len;
+                                            let uy = dy / len;
+                                            let nx = -uy;
+                                            let ny = ux;
+                                            let hl = (st.thickness * 3.5).max(12.0).min(len * 0.5);
+                                            let hw = hl * 0.5;
+                                            let lx = f32::from(b.x) - ux * hl + nx * hw;
+                                            let ly = f32::from(b.y) - uy * hl + ny * hw;
+                                            let rrx = f32::from(b.x) - ux * hl - nx * hw;
+                                            let rry = f32::from(b.y) - uy * hl - ny * hw;
+                                            pb.move_to(b);
+                                            pb.line_to(point(px(lx), px(ly)));
+                                            pb.move_to(b);
+                                            pb.line_to(point(px(rrx), px(rry)));
+                                        }
+                                        if let Ok(path) = pb.build() {
+                                            window.paint_path(path, col);
+                                        }
+                                    }
+                                }
+                                DrawTool::Rect => {
+                                    if st.points.len() >= 2 {
+                                        let a = to_pt(st.points[0]);
+                                        let b = to_pt(*st.points.last().unwrap());
+                                        let tl = point(a.x.min(b.x), a.y.min(b.y));
+                                        let br = point(a.x.max(b.x), a.y.max(b.y));
+                                        let mut pb = PathBuilder::stroke(sw);
+                                        pb.move_to(tl);
+                                        pb.line_to(point(br.x, tl.y));
+                                        pb.line_to(br);
+                                        pb.line_to(point(tl.x, br.y));
+                                        pb.line_to(tl);
+                                        if let Ok(path) = pb.build() {
+                                            window.paint_path(path, col);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some((u0, v0, u1, v1)) = crop_snapshot {
+                            let x0 = ix + u0 * rw;
+                            let y0 = iy + v0 * rh;
+                            let x1 = ix + u1 * rw;
+                            let y1 = iy + v1 * rh;
+                            let dim = rgba(0x00000099);
+                            window.paint_quad(fill(Bounds::new(point(px(ix), px(iy)), size(px(rw), px((y0 - iy).max(0.0)))), dim));
+                            window.paint_quad(fill(Bounds::new(point(px(ix), px(y1)), size(px(rw), px((iy + rh - y1).max(0.0)))), dim));
+                            window.paint_quad(fill(Bounds::new(point(px(ix), px(y0)), size(px((x0 - ix).max(0.0)), px((y1 - y0).max(0.0)))), dim));
+                            window.paint_quad(fill(Bounds::new(point(px(x1), px(y0)), size(px((ix + rw - x1).max(0.0)), px((y1 - y0).max(0.0)))), dim));
+                            let mut pb = PathBuilder::stroke(px(2.0));
+                            pb.move_to(point(px(x0), px(y0)));
+                            pb.line_to(point(px(x1), px(y0)));
+                            pb.line_to(point(px(x1), px(y1)));
+                            pb.line_to(point(px(x0), px(y1)));
+                            pb.line_to(point(px(x0), px(y0)));
+                            if let Ok(path) = pb.build() {
+                                window.paint_path(path, rgb(accent_col));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
     }
 
     fn render_strip(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2564,6 +3213,14 @@ impl Render for RocaVisorGpui {
                     }
                     return;
                 }
+                if ctrl && key == "z" {
+                    this.undo_last(cx);
+                    return;
+                }
+                if ctrl && key == "y" {
+                    this.redo_last(cx);
+                    return;
+                }
                 if ctrl && key == "s" {
                     this.save_current_as(cx);
                     return;
@@ -2592,7 +3249,26 @@ impl Render for RocaVisorGpui {
                         this.settings_open = false;
                         this.context_menu_pos = None;
                         this.compare_mode = false;
+                        this.crop_mode = false;
+                        this.draw_mode = false;
+                        this.eyedropper_mode = false;
+                        this.hovered_color = None;
                         this.delete_confirm_open = false;
+                        cx.notify();
+                    }
+                    "k" => {
+                        this.crop_mode = !this.crop_mode;
+                        if this.crop_mode {
+                            this.draw_mode = false;
+                            this.eyedropper_mode = false;
+                        }
+                        cx.notify();
+                    }
+                    "q" => {
+                        this.eyedropper_mode = !this.eyedropper_mode;
+                        if this.eyedropper_mode {
+                            this.crop_mode = false;
+                        }
                         cx.notify();
                     }
                     "o" => this.open_file(cx),
@@ -2642,11 +3318,11 @@ impl Render for RocaVisorGpui {
                     }
                     "delete" => this.request_delete(cx),
                     "m" => {
-                        this.config.ui_theme = match this.config.ui_theme {
-                            UiTheme::WarmEditorial => UiTheme::CyberNeon,
-                            UiTheme::CyberNeon => UiTheme::WarmEditorial,
-                        };
-                        this.save_cfg();
+                        this.draw_mode = !this.draw_mode;
+                        if this.draw_mode {
+                            this.crop_mode = false;
+                            this.eyedropper_mode = false;
+                        }
                         cx.notify();
                     }
                     _ => {}
@@ -2670,6 +3346,15 @@ impl Render for RocaVisorGpui {
                 d.child(self.render_strip(p, cx))
             })
             .child(self.render_bottombar(p, cx))
+            .when(self.crop_mode && !self.grid_mode, |d| {
+                d.child(self.render_crop_bar(p, cx))
+            })
+            .when(self.draw_mode && !self.grid_mode, |d| {
+                d.child(self.render_draw_bar(p, cx))
+            })
+            .when(self.eyedropper_mode && !self.grid_mode, |d| {
+                d.child(self.render_eyedropper_badge(p))
+            })
             .when(self.compare_mode && !self.grid_mode, |d| {
                 d.child(self.render_compare_bar(p, cx))
             })

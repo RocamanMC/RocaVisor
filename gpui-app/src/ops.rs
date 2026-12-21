@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use image::{imageops, RgbaImage};
 
+use crate::draw::{crop_rgba, rasterize_strokes_onto_rgba, DrawStroke};
 use crate::natural_sort::natural_cmp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,9 +119,22 @@ pub fn build_transformed_preview(path: &Path, adj: &ImageAdjustments) -> Result<
     Ok(out_path)
 }
 
-pub fn copy_image_to_clipboard(path: &Path, adj: &ImageAdjustments) -> Result<(), String> {
+pub fn copy_image_to_clipboard_ex(
+    path: &Path,
+    adj: &ImageAdjustments,
+    strokes: Option<&[DrawStroke]>,
+    crop: Option<(f32, f32, f32, f32)>,
+) -> Result<(), String> {
     let dyn_img = image::open(path).map_err(|e| format!("Error abriendo imagen: {e}"))?;
-    let rgba = adj.apply_to_rgba(dyn_img.to_rgba8());
+    let mut rgba = adj.apply_to_rgba(dyn_img.to_rgba8());
+    if let Some(st) = strokes {
+        if !st.is_empty() {
+            rasterize_strokes_onto_rgba(&mut rgba, st);
+        }
+    }
+    if let Some(cr) = crop {
+        rgba = crop_rgba(&rgba, cr);
+    }
     let data = arboard::ImageData {
         width: rgba.width() as usize,
         height: rgba.height() as usize,
@@ -128,6 +142,51 @@ pub fn copy_image_to_clipboard(path: &Path, adj: &ImageAdjustments) -> Result<()
     };
     let mut cb = arboard::Clipboard::new().map_err(|e| format!("Portapapeles: {e}"))?;
     cb.set_image(data).map_err(|e| format!("No se pudo copiar: {e}"))
+}
+
+pub fn save_image_as_ex(
+    path: &Path,
+    adj: &ImageAdjustments,
+    strokes: Option<&[DrawStroke]>,
+    crop: Option<(f32, f32, f32, f32)>,
+) -> Result<Option<PathBuf>, String> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("imagen");
+    let Some(dst) = rfd::FileDialog::new()
+        .set_file_name(format!("{stem}_editada.png"))
+        .add_filter("PNG", &["png"])
+        .add_filter("JPEG", &["jpg", "jpeg"])
+        .add_filter("WebP", &["webp"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    let dyn_img = image::open(path).map_err(|e| format!("Error abriendo imagen: {e}"))?;
+    let mut rgba = adj.apply_to_rgba(dyn_img.to_rgba8());
+    if let Some(st) = strokes {
+        if !st.is_empty() {
+            rasterize_strokes_onto_rgba(&mut rgba, st);
+        }
+    }
+    if let Some(cr) = crop {
+        rgba = crop_rgba(&rgba, cr);
+    }
+    rgba.save(&dst)
+        .map_err(|e| format!("Error al guardar: {e}"))?;
+    Ok(Some(dst))
+}
+
+pub fn sample_pixel_rgb(path: &Path, adj: &ImageAdjustments, u: f32, v: f32) -> Option<(u8, u8, u8)> {
+    let dyn_img = image::open(path).ok()?;
+    let rgba = adj.apply_to_rgba(dyn_img.to_rgba8());
+    let x = ((u.clamp(0.0, 1.0) * (rgba.width() as f32 - 1.0)).round() as u32)
+        .min(rgba.width().saturating_sub(1));
+    let y = ((v.clamp(0.0, 1.0) * (rgba.height() as f32 - 1.0)).round() as u32)
+        .min(rgba.height().saturating_sub(1));
+    let p = rgba.get_pixel(x, y);
+    Some((p[0], p[1], p[2]))
 }
 
 pub fn paste_image_from_clipboard() -> Result<PathBuf, String> {
@@ -145,27 +204,6 @@ pub fn paste_image_from_clipboard() -> Result<PathBuf, String> {
     rgba.save(&path)
         .map_err(|e| format!("Error guardando captura: {e}"))?;
     Ok(path)
-}
-
-pub fn save_image_as(path: &Path, adj: &ImageAdjustments) -> Result<Option<PathBuf>, String> {
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("imagen");
-    let Some(dst) = rfd::FileDialog::new()
-        .set_file_name(format!("{stem}_editada.png"))
-        .add_filter("PNG", &["png"])
-        .add_filter("JPEG", &["jpg", "jpeg"])
-        .add_filter("WebP", &["webp"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    let dyn_img = image::open(path).map_err(|e| format!("Error abriendo imagen: {e}"))?;
-    let rgba = adj.apply_to_rgba(dyn_img.to_rgba8());
-    rgba.save(&dst)
-        .map_err(|e| format!("Error al guardar: {e}"))?;
-    Ok(Some(dst))
 }
 
 pub fn reveal_in_explorer(path: &Path) {
