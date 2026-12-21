@@ -2592,24 +2592,91 @@ impl RocaVisorApp {
         }
     }
 
+    fn handle_frameless_resize(&self, ctx: &egui::Context) {
+        if self.fullscreen {
+            return;
+        }
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        if is_max {
+            return;
+        }
+        let rect = ctx.screen_rect();
+        let Some(pos) = ctx.pointer_hover_pos() else {
+            return;
+        };
+        let m = 5.0_f32;
+        let left = pos.x - rect.left() <= m;
+        let right = rect.right() - pos.x <= m;
+        let top = pos.y - rect.top() <= m;
+        let bottom = rect.bottom() - pos.y <= m;
+        let dir = match (left, right, top, bottom) {
+            (true, _, true, _) => Some(egui::ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(egui::ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(egui::ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(egui::ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(egui::ResizeDirection::West),
+            (_, true, _, _) => Some(egui::ResizeDirection::East),
+            (_, _, true, _) => Some(egui::ResizeDirection::North),
+            (_, _, _, true) => Some(egui::ResizeDirection::South),
+            _ => None,
+        };
+        if let Some(d) = dir {
+            let icon = match d {
+                egui::ResizeDirection::North | egui::ResizeDirection::South => {
+                    egui::CursorIcon::ResizeVertical
+                }
+                egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                    egui::CursorIcon::ResizeHorizontal
+                }
+                egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+                    egui::CursorIcon::ResizeNwSe
+                }
+                egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+                    egui::CursorIcon::ResizeNeSw
+                }
+            };
+            ctx.set_cursor_icon(icon);
+            if ctx.input(|i| i.pointer.primary_pressed()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(d));
+            }
+        }
+    }
+
     fn render_floating_header(&mut self, ctx: &egui::Context, canvas_size: Vec2) {
         let has_files = !self.files.is_empty();
         let has_img = self.displayed_image.is_some();
         let p = self.palette();
+        let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
         egui::TopBottomPanel::top("rocavisor_topbar")
             .exact_height(p.top_bar_h)
             .frame(
                 egui::Frame::none()
                     .fill(p.bar_bg)
-                    .inner_margin(egui::Margin::symmetric(18.0, 0.0)),
+                    .inner_margin(egui::Margin {
+                        left: 14.0,
+                        right: 0.0,
+                        top: 0.0,
+                        bottom: 0.0,
+                    }),
             )
             .show(ctx, |ui| {
                 let bar_rect = ui.max_rect();
+                let drag_resp = ui.interact(
+                    bar_rect,
+                    egui::Id::new("rocavisor_titlebar_drag"),
+                    Sense::click_and_drag(),
+                );
+                if drag_resp.drag_started_by(PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if drag_resp.double_clicked_by(PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
                 ui.painter().line_segment(
                     [
-                        Pos2::new(bar_rect.left() - 18.0, bar_rect.bottom()),
-                        Pos2::new(bar_rect.right() + 18.0, bar_rect.bottom()),
+                        Pos2::new(bar_rect.left() - 14.0, bar_rect.bottom()),
+                        Pos2::new(bar_rect.right(), bar_rect.bottom()),
                     ],
                     Stroke::new(1.0_f32, p.bar_bottom_border),
                 );
@@ -2704,7 +2771,115 @@ impl RocaVisorApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
+                        // Controles de ventana integrados en la misma barra (estilo moderno sin doble barra)
+                        let win_h = p.top_bar_h;
+                        let win_w = 42.0_f32;
+                        let old_gap = ui.spacing().item_spacing.x;
+                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                        // Botón Cerrar (×)
+                        let (close_r, close_resp) =
+                            ui.allocate_exact_size(Vec2::new(win_w, win_h), Sense::click());
+                        if close_resp.hovered() {
+                            ui.painter().rect_filled(
+                                close_r,
+                                0.0,
+                                Color32::from_rgb(232, 17, 35),
+                            );
+                        }
+                        let cc = close_r.center();
+                        let close_col = if close_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            p.btn_text
+                        };
+                        let cs = 4.6_f32;
+                        ui.painter().line_segment(
+                            [cc + Vec2::new(-cs, -cs), cc + Vec2::new(cs, cs)],
+                            Stroke::new(1.3_f32, close_col),
+                        );
+                        ui.painter().line_segment(
+                            [cc + Vec2::new(-cs, cs), cc + Vec2::new(cs, -cs)],
+                            Stroke::new(1.3_f32, close_col),
+                        );
+                        if close_resp.on_hover_text("Cerrar").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+
+                        // Botón Maximizar / Restaurar (□ / ❐)
+                        let (max_r, max_resp) =
+                            ui.allocate_exact_size(Vec2::new(win_w, win_h), Sense::click());
+                        if max_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(max_r, 0.0, Color32::from_white_alpha(20));
+                        }
+                        let mc = max_r.center();
+                        let max_col = if max_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            p.btn_text
+                        };
+                        if is_max {
+                            let r_back = Rect::from_center_size(
+                                mc + Vec2::new(1.5, -1.5),
+                                Vec2::splat(7.5),
+                            );
+                            let r_front = Rect::from_center_size(
+                                mc + Vec2::new(-1.5, 1.5),
+                                Vec2::splat(7.5),
+                            );
+                            ui.painter()
+                                .rect_stroke(r_back, 0.5, Stroke::new(1.2_f32, max_col));
+                            ui.painter().rect_filled(r_front, 0.5, p.bar_bg);
+                            ui.painter()
+                                .rect_stroke(r_front, 0.5, Stroke::new(1.2_f32, max_col));
+                        } else {
+                            ui.painter().rect_stroke(
+                                Rect::from_center_size(mc, Vec2::splat(9.0)),
+                                0.5,
+                                Stroke::new(1.2_f32, max_col),
+                            );
+                        }
+                        if max_resp
+                            .on_hover_text(if is_max { "Restaurar" } else { "Maximizar" })
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                        }
+
+                        // Botón Minimizar (—)
+                        let (min_r, min_resp) =
+                            ui.allocate_exact_size(Vec2::new(win_w, win_h), Sense::click());
+                        if min_resp.hovered() {
+                            ui.painter()
+                                .rect_filled(min_r, 0.0, Color32::from_white_alpha(20));
+                        }
+                        let nc = min_r.center();
+                        let min_col = if min_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            p.btn_text
+                        };
+                        ui.painter().line_segment(
+                            [nc + Vec2::new(-5.0, 0.5), nc + Vec2::new(5.0, 0.5)],
+                            Stroke::new(1.3_f32, min_col),
+                        );
+                        if min_resp.on_hover_text("Minimizar").clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        // Separador sutil entre controles de ventana y botones de la app
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(Vec2::new(13.0, win_h), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(sep_r.center().x, sep_r.top() + 14.0),
+                                Pos2::new(sep_r.center().x, sep_r.bottom() - 14.0),
+                            ],
+                            Stroke::new(1.0_f32, p.bar_bottom_border),
+                        );
+
+                        ui.spacing_mut().item_spacing.x = old_gap.max(8.0);
 
                         // Botón de Ajustes con icono de engranaje
                         let gear_id = ui.make_persistent_id("settings_popup");
@@ -4734,6 +4909,7 @@ impl eframe::App for RocaVisorApp {
         self.poll_scan(ctx);
         self.poll_ocr(ctx);
         self.poll_ai(ctx);
+        self.handle_frameless_resize(ctx);
         self.thumbs.poll_ready();
         self.sync_displayed_from_cache(ctx);
         self.sync_metadata_if_needed();

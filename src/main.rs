@@ -34,6 +34,7 @@ fn main() -> eframe::Result<()> {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RocaVisor")
+        .with_decorations(false)
         .with_inner_size([cfg.window_width.max(480.0), cfg.window_height.max(320.0)])
         .with_min_inner_size([480.0, 320.0])
         .with_drag_and_drop(true);
