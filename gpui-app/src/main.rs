@@ -1,114 +1,47 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[path = "../../src/ai.rs"]
+#[allow(dead_code)]
+mod ai;
+#[path = "../../src/config.rs"]
+#[allow(dead_code)]
+mod config;
+#[path = "../../src/metadata.rs"]
+#[allow(dead_code)]
+mod metadata;
 #[path = "../../src/natural_sort.rs"]
+#[allow(dead_code)]
 mod natural_sort;
+#[path = "../../src/ocr.rs"]
+#[allow(dead_code)]
+mod ocr;
 #[path = "../../src/scanner.rs"]
 #[allow(dead_code)]
 mod scanner;
 
-use std::borrow::Cow;
-use std::path::{Path, PathBuf};
+mod assets;
+mod ops;
+mod theme;
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use ai::{spawn_visual_index, spawn_visual_search, AiEvent};
+use assets::EmbeddedAssets;
+use config::{AppConfig, CanvasBg, EditorialBorder, UiTheme, WheelMode};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use metadata::extract_metadata;
+use ocr::{spawn_ocr_index, OcrEvent, OcrIndex};
+use ops::{
+    build_transformed_preview, copy_image_to_clipboard, paste_image_from_clipboard,
+    reveal_in_explorer, save_image_as, sort_files, transfer_file_to_dir, ImageAdjustments,
+    SortMode,
+};
 use scanner::is_supported_image;
-
-// ---- Assets SVG y PNG embebidos directamente en el binario ----
-struct EmbeddedAssets;
-
-impl AssetSource for EmbeddedAssets {
-    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        let bytes: Option<&'static [u8]> = match path {
-            "icons/image.svg" => Some(include_bytes!("../assets/icons/image.svg")),
-            "icons/folder.svg" => Some(include_bytes!("../assets/icons/folder.svg")),
-            "icons/grid.svg" => Some(include_bytes!("../assets/icons/grid.svg")),
-            "icons/strip.svg" => Some(include_bytes!("../assets/icons/strip.svg")),
-            "icons/zoom-in.svg" => Some(include_bytes!("../assets/icons/zoom-in.svg")),
-            "icons/zoom-out.svg" => Some(include_bytes!("../assets/icons/zoom-out.svg")),
-            "icons/fit.svg" => Some(include_bytes!("../assets/icons/fit.svg")),
-            "icons/info.svg" => Some(include_bytes!("../assets/icons/info.svg")),
-            "icons/settings.svg" => Some(include_bytes!("../assets/icons/settings.svg")),
-            "icons/chevron-left.svg" => Some(include_bytes!("../assets/icons/chevron-left.svg")),
-            "icons/chevron-right.svg" => Some(include_bytes!("../assets/icons/chevron-right.svg")),
-            "icons/win-min.svg" => Some(include_bytes!("../assets/icons/win-min.svg")),
-            "icons/win-max.svg" => Some(include_bytes!("../assets/icons/win-max.svg")),
-            "icons/win-restore.svg" => Some(include_bytes!("../assets/icons/win-restore.svg")),
-            "icons/win-close.svg" => Some(include_bytes!("../assets/icons/win-close.svg")),
-            "icons/x.svg" => Some(include_bytes!("../assets/icons/x.svg")),
-            "app-icon.png" => Some(include_bytes!("../../assets/rocavisor.png")),
-            _ => None,
-        };
-        Ok(bytes.map(Cow::Borrowed))
-    }
-
-    fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
-        Ok(Vec::new())
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ThemeKind {
-    WarmEditorial,
-    CyberNeon,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MatKind {
-    None,
-    White,
-    Black,
-}
-
-#[derive(Clone, Copy)]
-struct Palette {
-    is_editorial: bool,
-    bg: u32,
-    stage_bg: u32,
-    bar: u32,
-    panel: u32,
-    border: u32,
-    btn_bg: u32,
-    btn_hover: u32,
-    accent: u32,
-    accent_fg: u32,
-    text: u32,
-    muted: u32,
-}
-
-impl Palette {
-    fn for_theme(t: ThemeKind) -> Self {
-        match t {
-            ThemeKind::WarmEditorial => Self {
-                is_editorial: true,
-                bg: 0x201c19,
-                stage_bg: 0x24201c,
-                bar: 0x171412,
-                panel: 0x231f1b,
-                border: 0x3b332d,
-                btn_bg: 0x2b2521,
-                btn_hover: 0x38302a,
-                accent: 0xd97706,
-                accent_fg: 0x14110f,
-                text: 0xf5f0e8,
-                muted: 0xb0a79d,
-            },
-            ThemeKind::CyberNeon => Self {
-                is_editorial: false,
-                bg: 0x0b1020,
-                stage_bg: 0x0d1328,
-                bar: 0x090d1b,
-                panel: 0x101830,
-                border: 0x243b61,
-                btn_bg: 0x14213d,
-                btn_hover: 0x1e3259,
-                accent: 0x22d3ee,
-                accent_fg: 0x04131d,
-                text: 0xeaf8ff,
-                muted: 0x8cc8e8,
-            },
-        }
-    }
-}
+use theme::{icon_btn, icon_label_btn, menu_row, pill_choice, svg_icon, toggle_row, Palette};
 
 fn file_name_str(path: &Path) -> String {
     path.file_name()
@@ -137,37 +70,121 @@ fn ext_upper(path: &Path) -> String {
 
 struct RocaVisorGpui {
     focus_handle: FocusHandle,
-    theme: ThemeKind,
-    mat: MatKind,
+    config: AppConfig,
+
     folder: Option<PathBuf>,
     files: Vec<PathBuf>,
     current: usize,
-    show_strip: bool,
-    show_info: bool,
+
+    // UI overlays
     settings_open: bool,
     grid_mode: bool,
+    context_menu_pos: Option<Point<Pixels>>,
+    delete_confirm_open: bool,
+    rename_open: bool,
+    rename_text: String,
+
+    // Transformaciones & Editor rápido
     zoom_scale: f32,
+    adj: ImageAdjustments,
+    preview_path: Option<PathBuf>,
+    editor_open: bool,
+
+    // Comparador lado a lado (V)
+    compare_mode: bool,
+    compare_path: Option<PathBuf>,
+    compare_sync: bool,
+    compare_zoom_b: f32,
+
+    // Metadatos ocultos (Info)
+    meta_path: Option<PathBuf>,
+    meta_entries: Vec<(String, String)>,
+
+    // Galería: búsqueda y ordenación
+    search_query: String,
+    search_focused: bool,
+    sort_mode: SortMode,
+    sort_asc: bool,
+
+    // OCR local (0 MB) & IA visual opcional (CLIP ONNX)
+    ocr_index: OcrIndex,
+    ocr_rx: Option<Receiver<OcrEvent>>,
+    ocr_status: Option<String>,
+    ai_rx: Option<Receiver<AiEvent>>,
+    ai_status: Option<String>,
+    ai_filter: Option<HashSet<String>>,
+
+    // Presentación & Toasts
+    slideshow_active: bool,
+    toast: Option<(String, Instant)>,
+    fullscreen: bool,
 }
 
 impl RocaVisorGpui {
-    fn new(cx: &mut Context<Self>, initial: Option<PathBuf>) -> Self {
+    fn new(cx: &mut Context<Self>, initial: Option<PathBuf>, config: AppConfig) -> Self {
         let mut app = Self {
             focus_handle: cx.focus_handle(),
-            theme: ThemeKind::WarmEditorial,
-            mat: MatKind::None,
+            config,
             folder: None,
             files: Vec::new(),
             current: 0,
-            show_strip: true,
-            show_info: false,
             settings_open: false,
             grid_mode: false,
+            context_menu_pos: None,
+            delete_confirm_open: false,
+            rename_open: false,
+            rename_text: String::new(),
             zoom_scale: 1.0,
+            adj: ImageAdjustments::default(),
+            preview_path: None,
+            editor_open: false,
+            compare_mode: false,
+            compare_path: None,
+            compare_sync: false,
+            compare_zoom_b: 1.0,
+            meta_path: None,
+            meta_entries: Vec::new(),
+            search_query: String::new(),
+            search_focused: false,
+            sort_mode: SortMode::Name,
+            sort_asc: true,
+            ocr_index: OcrIndex::load(),
+            ocr_rx: None,
+            ocr_status: None,
+            ai_rx: None,
+            ai_status: None,
+            ai_filter: None,
+            slideshow_active: false,
+            toast: None,
+            fullscreen: false,
         };
         if let Some(p) = initial {
             app.load_path(p);
         }
         app
+    }
+
+    fn save_cfg(&self) {
+        self.config.save();
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_millis(2400)));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some((_, until)) = &app.toast {
+                    if Instant::now() >= *until {
+                        app.toast = None;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn load_path(&mut self, path: PathBuf) {
@@ -179,20 +196,18 @@ impl RocaVisorGpui {
             return;
         };
 
-        let mut entries: Vec<(String, PathBuf)> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
         if let Ok(rd) = std::fs::read_dir(&folder) {
             for e in rd.flatten() {
                 let p = e.path();
                 if is_supported_image(&p)
                     && e.file_type().map(|t| t.is_file()).unwrap_or(false)
                 {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    entries.push((name, p));
+                    files.push(p);
                 }
             }
         }
-        entries.sort_by(|a, b| natural_sort::natural_cmp(&a.0, &b.0));
-        let files: Vec<PathBuf> = entries.into_iter().map(|(_, p)| p).collect();
+        sort_files(&mut files, self.sort_mode, self.sort_asc);
         let initial_idx = target
             .and_then(|t| {
                 let tl = t.to_string_lossy().to_lowercase();
@@ -205,7 +220,48 @@ impl RocaVisorGpui {
         self.folder = Some(folder);
         self.files = files;
         self.current = initial_idx;
-        self.zoom_scale = 1.0;
+        self.reset_image_state();
+        self.sync_metadata();
+    }
+
+    fn reset_image_state(&mut self) {
+        if !self.config.lock_zoom_across_images {
+            self.zoom_scale = 1.0;
+        }
+        self.adj = ImageAdjustments::default();
+        self.preview_path = None;
+    }
+
+    fn sync_metadata(&mut self) {
+        let cur = self.files.get(self.current).cloned();
+        if cur != self.meta_path {
+            self.meta_entries = cur
+                .as_deref()
+                .map(extract_metadata)
+                .unwrap_or_default();
+            self.meta_path = cur;
+        }
+    }
+
+    fn rebuild_preview(&mut self, cx: &mut Context<Self>) {
+        if self.adj.is_identity() {
+            self.preview_path = None;
+            cx.notify();
+            return;
+        }
+        if let Some(path) = self.files.get(self.current) {
+            match build_transformed_preview(path, &self.adj) {
+                Ok(p) => self.preview_path = Some(p),
+                Err(e) => self.set_toast(e, cx),
+            }
+        }
+        cx.notify();
+    }
+
+    fn active_display_path(&self) -> Option<PathBuf> {
+        self.preview_path
+            .clone()
+            .or_else(|| self.files.get(self.current).cloned())
     }
 
     fn open_file(&mut self, cx: &mut Context<Self>) {
@@ -220,6 +276,7 @@ impl RocaVisorGpui {
         {
             self.load_path(file);
             self.settings_open = false;
+            self.context_menu_pos = None;
             cx.notify();
         }
     }
@@ -228,6 +285,7 @@ impl RocaVisorGpui {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
             self.load_path(dir);
             self.settings_open = false;
+            self.context_menu_pos = None;
             cx.notify();
         }
     }
@@ -238,177 +296,396 @@ impl RocaVisorGpui {
         }
         let len = self.files.len() as isize;
         self.current = (self.current as isize + delta).rem_euclid(len) as usize;
-        self.zoom_scale = 1.0;
+        self.reset_image_state();
+        self.sync_metadata();
         cx.notify();
     }
 
-    fn svg_icon(path: &'static str, size_px: f32, color: u32) -> impl IntoElement {
-        svg()
-            .path(path)
-            .w(px(size_px))
-            .h(px(size_px))
-            .text_color(rgb(color))
+    fn start_compare_picker(&mut self, cx: &mut Context<Self>) {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Elegir segunda foto para comparar (B)")
+            .add_filter(
+                "Imágenes",
+                &[
+                    "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "tif", "tiff", "tga", "qoi",
+                ],
+            );
+        if let Some(cur) = self.files.get(self.current) {
+            if let Some(parent) = cur.parent() {
+                dlg = dlg.set_directory(parent);
+            }
+        }
+        if let Some(chosen) = dlg.pick_file() {
+            self.compare_path = Some(chosen);
+            self.compare_mode = true;
+            self.compare_zoom_b = 1.0;
+            self.grid_mode = false;
+            self.context_menu_pos = None;
+            cx.notify();
+        }
     }
 
-    fn icon_label_btn(
-        id: impl Into<ElementId>,
-        icon: &'static str,
-        label: impl Into<SharedString>,
-        p: Palette,
-        active: bool,
-    ) -> Stateful<Div> {
-        let bg = if active { p.accent } else { p.btn_bg };
-        let fg = if active { p.accent_fg } else { p.text };
-        let border = if active { p.accent } else { p.border };
-        let radius = if p.is_editorial { px(9.0) } else { px(7.0) };
+    fn toggle_slideshow(&mut self, cx: &mut Context<Self>) {
+        if self.files.len() < 2 {
+            return;
+        }
+        self.slideshow_active = !self.slideshow_active;
+        if self.slideshow_active {
+            let secs = self.config.slideshow_secs.max(1);
+            self.set_toast(format!("Presentación iniciada ({secs}s)"), cx);
+            self.schedule_slideshow_tick(cx);
+        } else {
+            self.set_toast("Presentación pausada", cx);
+        }
+        cx.notify();
+    }
 
-        div()
-            .id(id)
-            .h(px(34.0))
-            .px_3()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .rounded(radius)
-            .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(bg))
-            .text_color(rgb(fg))
-            .text_sm()
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .hover(move |s| {
-                if active {
-                    s.opacity(0.92)
-                } else {
-                    s.bg(rgb(p.btn_hover))
+    fn schedule_slideshow_tick(&self, cx: &mut Context<Self>) {
+        let secs = self.config.slideshow_secs.max(1);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(secs))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.slideshow_active && app.files.len() > 1 {
+                    app.nav(1, cx);
+                    app.schedule_slideshow_tick(cx);
                 }
-            })
-            .child(Self::svg_icon(icon, 16.0, fg))
-            .child(label.into())
+            });
+        })
+        .detach();
     }
 
-    fn icon_btn(
-        id: impl Into<ElementId>,
-        icon: &'static str,
-        p: Palette,
-        active: bool,
-    ) -> Stateful<Div> {
-        let bg = if active { p.accent } else { p.btn_bg };
-        let fg = if active { p.accent_fg } else { p.text };
-        let border = if active { p.accent } else { p.border };
-        let radius = if p.is_editorial { px(9.0) } else { px(7.0) };
+    fn copy_current_image(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.files.get(self.current).cloned() {
+            match copy_image_to_clipboard(&path, &self.adj) {
+                Ok(()) => self.set_toast("Imagen copiada al portapapeles", cx),
+                Err(e) => self.set_toast(e, cx),
+            }
+        }
+    }
 
-        div()
-            .id(id)
-            .w(px(34.0))
-            .h(px(34.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(radius)
-            .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(bg))
-            .cursor_pointer()
-            .hover(move |s| {
-                if active {
-                    s.opacity(0.92)
+    fn paste_image(&mut self, cx: &mut Context<Self>) {
+        match paste_image_from_clipboard() {
+            Ok(p) => {
+                self.load_path(p);
+                self.set_toast("Imagen pegada desde el portapapeles", cx);
+            }
+            Err(e) => self.set_toast(e, cx),
+        }
+    }
+
+    fn save_current_as(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.files.get(self.current).cloned() {
+            match save_image_as(&path, &self.adj) {
+                Ok(Some(dst)) => self.set_toast(format!("Guardado: {}", file_name_str(&dst)), cx),
+                Ok(None) => {}
+                Err(e) => self.set_toast(e, cx),
+            }
+        }
+    }
+
+    fn transfer_current(&mut self, move_file: bool, cx: &mut Context<Self>) {
+        let Some(src) = self.files.get(self.current).cloned() else {
+            return;
+        };
+        let title = if move_file {
+            "Mover imagen a carpeta"
+        } else {
+            "Copiar imagen a carpeta"
+        };
+        let Some(dst_dir) = rfd::FileDialog::new().set_title(title).pick_folder() else {
+            return;
+        };
+        match transfer_file_to_dir(&src, &dst_dir, move_file) {
+            Ok(_) => {
+                if move_file {
+                    self.files.remove(self.current);
+                    if self.current >= self.files.len() && !self.files.is_empty() {
+                        self.current = self.files.len() - 1;
+                    }
+                    self.reset_image_state();
+                    self.sync_metadata();
+                    self.set_toast("Imagen movida", cx);
                 } else {
-                    s.bg(rgb(p.btn_hover))
+                    self.set_toast("Imagen copiada a la carpeta", cx);
                 }
-            })
-            .child(Self::svg_icon(icon, 16.0, fg))
+            }
+            Err(e) => self.set_toast(e, cx),
+        }
     }
 
-    fn pill_choice(
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
-        p: Palette,
-        active: bool,
-    ) -> Stateful<Div> {
-        let bg = if active { p.accent } else { p.btn_bg };
-        let fg = if active { p.accent_fg } else { p.text };
-        let border = if active { p.accent } else { p.border };
-
-        div()
-            .id(id)
-            .h(px(30.0))
-            .px_3()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(rgb(border))
-            .bg(rgb(bg))
-            .text_color(rgb(fg))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .cursor_pointer()
-            .hover(move |s| {
-                if active {
-                    s.opacity(0.92)
-                } else {
-                    s.bg(rgb(p.btn_hover))
-                }
-            })
-            .child(label.into())
+    fn request_delete(&mut self, cx: &mut Context<Self>) {
+        if self.files.is_empty() {
+            return;
+        }
+        if self.config.confirm_delete {
+            self.delete_confirm_open = true;
+            cx.notify();
+        } else {
+            self.execute_delete(cx);
+        }
     }
 
-    fn toggle_row(
-        id: impl Into<ElementId>,
-        label: &'static str,
-        value: bool,
-        p: Palette,
-    ) -> Stateful<Div> {
-        let track_bg = if value { p.accent } else { p.border };
-        let knob_bg = if value { p.accent_fg } else { p.text };
+    fn execute_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.files.get(self.current).cloned() else {
+            return;
+        };
+        match trash::delete(&path) {
+            Ok(()) => {
+                self.files.remove(self.current);
+                if self.current >= self.files.len() && !self.files.is_empty() {
+                    self.current = self.files.len() - 1;
+                }
+                self.reset_image_state();
+                self.sync_metadata();
+                self.set_toast("Imagen enviada a la papelera", cx);
+            }
+            Err(e) => self.set_toast(format!("Error al borrar: {e}"), cx),
+        }
+        self.delete_confirm_open = false;
+        cx.notify();
+    }
 
-        div()
-            .id(id)
-            .w_full()
-            .h(px(34.0))
-            .px_2()
-            .rounded(px(8.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .cursor_pointer()
-            .hover(move |s| s.bg(rgb(p.btn_hover)))
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(p.text))
-                    .child(label),
-            )
-            .child(
-                div()
-                    .w(px(38.0))
-                    .h(px(22.0))
-                    .rounded(px(999.0))
-                    .bg(rgb(track_bg))
-                    .p(px(3.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .when(value, |d| d.justify_end())
-                    .when(!value, |d| d.justify_start())
-                    .child(
-                        div()
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(999.0))
-                            .bg(rgb(knob_bg))
-                            .shadow_sm(),
-                    ),
-            )
+    fn execute_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(old) = self.files.get(self.current).cloned() else {
+            return;
+        };
+        let new_name = self.rename_text.trim().to_string();
+        if new_name.is_empty() || new_name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        {
+            self.set_toast("Nombre de archivo no válido", cx);
+            return;
+        }
+        let Some(parent) = old.parent() else { return };
+        let dst = parent.join(&new_name);
+        if dst == old {
+            self.rename_open = false;
+            cx.notify();
+            return;
+        }
+        if dst.exists() {
+            self.set_toast("Ya existe un archivo con ese nombre", cx);
+            return;
+        }
+        match std::fs::rename(&old, &dst) {
+            Ok(()) => {
+                self.files[self.current] = dst;
+                self.sync_metadata();
+                self.rename_open = false;
+                self.set_toast(format!("Renombrado a {new_name}"), cx);
+            }
+            Err(e) => self.set_toast(format!("Error al renombrar: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    fn apply_sort(&mut self, mode: SortMode, asc: bool, cx: &mut Context<Self>) {
+        let cur_path = self.files.get(self.current).cloned();
+        self.sort_mode = mode;
+        self.sort_asc = asc;
+        sort_files(&mut self.files, mode, asc);
+        if let Some(cp) = cur_path {
+            if let Some(pos) = self.files.iter().position(|p| p == &cp) {
+                self.current = pos;
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_ocr(&mut self, cx: &mut Context<Self>) {
+        if self.ocr_rx.is_some() {
+            return;
+        }
+        let Some(folder) = self.folder.clone() else {
+            self.set_toast("Abre primero una carpeta", cx);
+            return;
+        };
+        self.ocr_rx = Some(spawn_ocr_index(folder));
+        self.ocr_status = Some("OCR...".to_string());
+        self.set_toast("Indexando texto OCR en segundo plano", cx);
+        self.poll_ocr_loop(cx);
+    }
+
+    fn poll_ocr_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let keep = this
+                .update(cx, |app, cx| {
+                    let events: Vec<OcrEvent> = {
+                        let Some(ref rx) = app.ocr_rx else {
+                            return false;
+                        };
+                        let mut b = Vec::new();
+                        while let Ok(ev) = rx.try_recv() {
+                            b.push(ev);
+                        }
+                        b
+                    };
+                    let mut done = false;
+                    for ev in events {
+                        match ev {
+                            OcrEvent::Progress(d, t) => {
+                                app.ocr_status = Some(format!("OCR {d}/{t}"));
+                                cx.notify();
+                            }
+                            OcrEvent::Done(s) => {
+                                app.ocr_index = OcrIndex::load();
+                                app.ocr_status = None;
+                                app.set_toast(format!("{s} ({} con texto)", app.ocr_index.count()), cx);
+                                done = true;
+                            }
+                            OcrEvent::Error(e) => {
+                                app.ocr_status = None;
+                                app.set_toast(e, cx);
+                                done = true;
+                            }
+                        }
+                    }
+                    if done {
+                        app.ocr_rx = None;
+                        cx.notify();
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn start_ai_index(&mut self, cx: &mut Context<Self>) {
+        if self.ai_rx.is_some() {
+            return;
+        }
+        let Some(folder) = self.folder.clone() else {
+            self.set_toast("Abre primero una carpeta", cx);
+            return;
+        };
+        self.ai_rx = Some(spawn_visual_index(folder));
+        self.ai_status = Some("IA...".to_string());
+        self.set_toast("Indexando con CLIP (1ª vez ~150 MB)", cx);
+        self.poll_ai_loop(cx);
+    }
+
+    fn start_ai_search(&mut self, cx: &mut Context<Self>) {
+        let q = self.search_query.trim().to_string();
+        if q.is_empty() {
+            self.set_toast("Escribe qué quieres buscar", cx);
+            return;
+        }
+        if self.ai_rx.is_some() {
+            return;
+        }
+        self.ai_rx = Some(spawn_visual_search(q));
+        self.ai_status = Some("Buscando...".to_string());
+        cx.notify();
+        self.poll_ai_loop(cx);
+    }
+
+    fn poll_ai_loop(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let keep = this
+                .update(cx, |app, cx| {
+                    let events: Vec<AiEvent> = {
+                        let Some(ref rx) = app.ai_rx else {
+                            return false;
+                        };
+                        let mut b = Vec::new();
+                        while let Ok(ev) = rx.try_recv() {
+                            b.push(ev);
+                        }
+                        b
+                    };
+                    let mut done = false;
+                    for ev in events {
+                        match ev {
+                            AiEvent::IndexProgress(d, t) => {
+                                app.ai_status = Some(if t > 0 {
+                                    format!("IA {d}/{t}")
+                                } else {
+                                    "IA modelo...".to_string()
+                                });
+                                cx.notify();
+                            }
+                            AiEvent::IndexDone(s) => {
+                                app.ai_status = None;
+                                app.set_toast(s, cx);
+                                done = true;
+                            }
+                            AiEvent::SearchDone(hits) => {
+                                let c = hits.len();
+                                app.ai_filter = Some(hits);
+                                app.ai_status = None;
+                                app.set_toast(format!("IA: {c} coincidencia(s)"), cx);
+                                done = true;
+                            }
+                            AiEvent::Error(e) => {
+                                app.ai_status = None;
+                                app.set_toast(e, cx);
+                                done = true;
+                            }
+                        }
+                    }
+                    if done {
+                        app.ai_rx = None;
+                        cx.notify();
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn filtered_indices(&self) -> Vec<usize> {
+        let q = self.search_query.trim().to_lowercase();
+        if q.is_empty() && self.ai_filter.is_none() {
+            return (0..self.files.len()).collect();
+        }
+        self.files
+            .iter()
+            .enumerate()
+            .filter(|(_, path)| {
+                let by_name = !q.is_empty() && file_name_str(path).to_lowercase().contains(&q);
+                let by_ocr = !q.is_empty() && self.ocr_index.matches(path, &q);
+                let by_ai = self
+                    .ai_filter
+                    .as_ref()
+                    .map(|set| set.contains(&path.to_string_lossy().to_lowercase()))
+                    .unwrap_or(false);
+                by_name || by_ocr || by_ai
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn canvas_bg_hex(&self, p: Palette) -> u32 {
+        match self.config.canvas_bg {
+            CanvasBg::Ambient | CanvasBg::Dark => p.stage_bg,
+            CanvasBg::Black => 0x050506,
+            CanvasBg::Gray => 0x2f3033,
+            CanvasBg::Checker => p.stage_bg,
+        }
     }
 
     fn render_titlebar(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_max = window.is_maximized();
+        let has_img = !self.files.is_empty();
         let current_name = self
             .files
             .get(self.current)
@@ -433,23 +710,17 @@ impl RocaVisorGpui {
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .child(img("app-icon.png").w(px(26.0)).h(px(26.0)).rounded(px(7.0)).mr_1())
                     .child(
-                        img("app-icon.png")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(7.0))
-                            .mr_1(),
-                    )
-                    .child(
-                        Self::icon_label_btn("btn-open", "icons/image.svg", "Abrir", p, false)
+                        icon_label_btn("btn-open", "icons/image.svg", "Abrir", p, false)
                             .on_click(cx.listener(|this, _, _, cx| this.open_file(cx))),
                     )
                     .child(
-                        Self::icon_label_btn("btn-folder", "icons/folder.svg", "Carpeta", p, false)
+                        icon_label_btn("btn-folder", "icons/folder.svg", "Carpeta", p, false)
                             .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
                     )
                     .child(
-                        Self::icon_label_btn(
+                        icon_label_btn(
                             "btn-grid",
                             "icons/grid.svg",
                             if self.grid_mode { "Visor" } else { "Galería" },
@@ -462,15 +733,16 @@ impl RocaVisorGpui {
                         })),
                     )
                     .child(
-                        Self::icon_label_btn(
+                        icon_label_btn(
                             "btn-strip",
                             "icons/strip.svg",
                             "Miniaturas",
                             p,
-                            self.show_strip,
+                            self.config.show_filmstrip,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_strip = !this.show_strip;
+                            this.config.show_filmstrip = !this.config.show_filmstrip;
+                            this.save_cfg();
                             cx.notify();
                         })),
                     ),
@@ -483,7 +755,7 @@ impl RocaVisorGpui {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px_4()
+                    .px_3()
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         div()
@@ -494,16 +766,16 @@ impl RocaVisorGpui {
                             .child(current_name),
                     ),
             )
-            // Derecha: zoom + info + ajustes + controles de ventana SVG
+            // Derecha: herramientas compactas + controles ventana
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .h_full()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
-                        Self::icon_btn("btn-zout", "icons/zoom-out.svg", p, false).on_click(
+                        icon_btn("btn-zout", "icons/zoom-out.svg", p, false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.zoom_scale = (this.zoom_scale / 1.2).max(0.25);
                                 cx.notify();
@@ -511,7 +783,7 @@ impl RocaVisorGpui {
                         ),
                     )
                     .child(
-                        Self::icon_btn(
+                        icon_btn(
                             "btn-fit",
                             "icons/fit.svg",
                             p,
@@ -523,32 +795,76 @@ impl RocaVisorGpui {
                         })),
                     )
                     .child(
-                        Self::icon_btn("btn-zin", "icons/zoom-in.svg", p, false).on_click(
+                        icon_btn("btn-zin", "icons/zoom-in.svg", p, false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.zoom_scale = (this.zoom_scale * 1.2).min(4.0);
                                 cx.notify();
                             }),
                         ),
                     )
+                    .when(has_img, |d| {
+                        d.child(
+                            icon_btn("btn-fliph", "icons/flip-h.svg", p, self.adj.flip_h).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.adj.flip_h = !this.adj.flip_h;
+                                    this.rebuild_preview(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_btn("btn-rot", "icons/rotate.svg", p, (self.adj.rotation % 4) != 0)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.adj.rotation = (this.adj.rotation + 1) % 4;
+                                    this.rebuild_preview(cx);
+                                })),
+                        )
+                    })
                     .child(
-                        Self::icon_btn("btn-info", "icons/info.svg", p, self.show_info).on_click(
+                        icon_btn(
+                            "btn-play",
+                            if self.slideshow_active {
+                                "icons/pause.svg"
+                            } else {
+                                "icons/play.svg"
+                            },
+                            p,
+                            self.slideshow_active,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_slideshow(cx))),
+                    )
+                    .child(
+                        icon_btn(
+                            "btn-fs",
+                            if self.fullscreen {
+                                "icons/minimize.svg"
+                            } else {
+                                "icons/fullscreen.svg"
+                            },
+                            p,
+                            self.fullscreen,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            window.toggle_fullscreen();
+                            this.fullscreen = !this.fullscreen;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        icon_btn("btn-info", "icons/info.svg", p, self.config.show_info).on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.show_info = !this.show_info;
+                                this.config.show_info = !this.config.show_info;
+                                this.save_cfg();
                                 cx.notify();
                             }),
                         ),
                     )
                     .child(
-                        Self::icon_btn(
-                            "btn-settings",
-                            "icons/settings.svg",
-                            p,
-                            self.settings_open,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.settings_open = !this.settings_open;
-                            cx.notify();
-                        })),
+                        icon_btn("btn-settings", "icons/settings.svg", p, self.settings_open)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings_open = !this.settings_open;
+                                this.context_menu_pos = None;
+                                cx.notify();
+                            })),
                     )
                     .child(div().w(px(1.0)).h(px(22.0)).mx_1().bg(rgb(p.border)))
                     .child(
@@ -559,7 +875,7 @@ impl RocaVisorGpui {
                             .child(
                                 div()
                                     .id("win-min")
-                                    .w(px(46.0))
+                                    .w(px(44.0))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -567,12 +883,12 @@ impl RocaVisorGpui {
                                     .cursor_pointer()
                                     .window_control_area(WindowControlArea::Min)
                                     .hover(|s| s.bg(rgb(p.btn_hover)))
-                                    .child(Self::svg_icon("icons/win-min.svg", 15.0, p.text)),
+                                    .child(svg_icon("icons/win-min.svg", 15.0, p.text)),
                             )
                             .child(
                                 div()
                                     .id("win-max")
-                                    .w(px(46.0))
+                                    .w(px(44.0))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -580,7 +896,7 @@ impl RocaVisorGpui {
                                     .cursor_pointer()
                                     .window_control_area(WindowControlArea::Max)
                                     .hover(|s| s.bg(rgb(p.btn_hover)))
-                                    .child(Self::svg_icon(
+                                    .child(svg_icon(
                                         if is_max {
                                             "icons/win-restore.svg"
                                         } else {
@@ -593,7 +909,7 @@ impl RocaVisorGpui {
                             .child(
                                 div()
                                     .id("win-close")
-                                    .w(px(46.0))
+                                    .w(px(44.0))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -603,7 +919,7 @@ impl RocaVisorGpui {
                                     .on_click(cx.listener(|_, _, window, _| {
                                         window.remove_window();
                                     }))
-                                    .child(Self::svg_icon("icons/win-close.svg", 15.0, p.text)),
+                                    .child(svg_icon("icons/win-close.svg", 15.0, p.text)),
                             ),
                     ),
             )
@@ -627,7 +943,7 @@ impl RocaVisorGpui {
                     .absolute()
                     .top(px(10.0))
                     .right(px(16.0))
-                    .w(px(300.0))
+                    .w(px(320.0))
                     .p_4()
                     .rounded(px(14.0))
                     .bg(rgb(p.panel))
@@ -636,8 +952,466 @@ impl RocaVisorGpui {
                     .shadow_lg()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_2p5()
                     .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text))
+                                    .child("Ajustes"),
+                            )
+                            .child(
+                                div()
+                                    .id("close-settings")
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgb(p.btn_hover)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(svg_icon("icons/x.svg", 14.0, p.muted)),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(rgb(p.muted)).child("Tema"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(
+                                        pill_choice(
+                                            "t-warm",
+                                            "Warm Editorial",
+                                            p,
+                                            self.config.ui_theme == UiTheme::WarmEditorial,
+                                        )
+                                        .flex_1()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.ui_theme = UiTheme::WarmEditorial;
+                                            this.save_cfg();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_choice(
+                                            "t-neon",
+                                            "Cyber Neon",
+                                            p,
+                                            self.config.ui_theme == UiTheme::CyberNeon,
+                                        )
+                                        .flex_1()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.ui_theme = UiTheme::CyberNeon;
+                                            this.save_cfg();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(rgb(p.muted)).child("Borde de foto"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(
+                                        pill_choice(
+                                            "m-none",
+                                            "Sin borde",
+                                            p,
+                                            self.config.editorial_border == EditorialBorder::None,
+                                        )
+                                        .flex_1()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.editorial_border = EditorialBorder::None;
+                                            this.save_cfg();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_choice(
+                                            "m-white",
+                                            "Blanco",
+                                            p,
+                                            self.config.editorial_border == EditorialBorder::White,
+                                        )
+                                        .flex_1()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.editorial_border = EditorialBorder::White;
+                                            this.save_cfg();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        pill_choice(
+                                            "m-black",
+                                            "Negro",
+                                            p,
+                                            self.config.editorial_border == EditorialBorder::Black,
+                                        )
+                                        .flex_1()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.config.editorial_border = EditorialBorder::Black;
+                                            this.save_cfg();
+                                            cx.notify();
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                toggle_row("sw-strip", "Tira de miniaturas (T)", self.config.show_filmstrip, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.show_filmstrip = !this.config.show_filmstrip;
+                                        this.save_cfg();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toggle_row("sw-info", "Panel de información (I)", self.config.show_info, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.show_info = !this.config.show_info;
+                                        this.save_cfg();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toggle_row("sw-meta", "Metadatos ocultos en Info", self.config.show_metadata, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.show_metadata = !this.config.show_metadata;
+                                        this.save_cfg();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toggle_row("sw-lockz", "Fijar zoom al cambiar (Z)", self.config.lock_zoom_across_images, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.lock_zoom_across_images = !this.config.lock_zoom_across_images;
+                                        this.save_cfg();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toggle_row("sw-del", "Confirmar al borrar", self.config.confirm_delete, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.config.confirm_delete = !this.config.confirm_delete;
+                                        this.save_cfg();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(div().text_xs().text_color(rgb(p.muted)).child("Presentación (segundos)"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1p5()
+                                    .children([1u64, 2, 3, 5, 10].into_iter().map(|s| {
+                                        pill_choice(
+                                            ("sl", s as usize),
+                                            format!("{s}s"),
+                                            p,
+                                            self.config.slideshow_secs == s,
+                                        )
+                                        .flex_1()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.config.slideshow_secs = s;
+                                            this.save_cfg();
+                                            cx.notify();
+                                        }))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                pill_choice(
+                                    "btn-bg-cycle",
+                                    format!("Fondo: {}", self.config.canvas_bg.label()),
+                                    p,
+                                    false,
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.canvas_bg = this.config.canvas_bg.next();
+                                    this.save_cfg();
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                pill_choice(
+                                    "btn-wheel-cycle",
+                                    self.config.wheel_mode.label(),
+                                    p,
+                                    false,
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.config.wheel_mode = this.config.wheel_mode.toggle();
+                                    this.save_cfg();
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
+                    .child(
+                        icon_label_btn(
+                            "set-editor",
+                            "icons/sliders.svg",
+                            if self.editor_open {
+                                "Cerrar editor rápido (E)"
+                            } else {
+                                "Editor rápido (E)"
+                            },
+                            p,
+                            self.editor_open,
+                        )
+                        .justify_center()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.editor_open = !this.editor_open;
+                            this.settings_open = false;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap_2()
+                            .child(
+                                pill_choice(
+                                    "set-ocr",
+                                    self.ocr_status
+                                        .clone()
+                                        .unwrap_or_else(|| format!("OCR ({})", self.ocr_index.count())),
+                                    p,
+                                    self.ocr_rx.is_some(),
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_ocr(cx);
+                                    this.settings_open = false;
+                                })),
+                            )
+                            .child(
+                                pill_choice(
+                                    "set-ai",
+                                    self.ai_status
+                                        .clone()
+                                        .unwrap_or_else(|| "Indexar IA".to_string()),
+                                    p,
+                                    self.ai_rx.is_some(),
+                                )
+                                .flex_1()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_ai_index(cx);
+                                    this.settings_open = false;
+                                })),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_context_menu(&self, pos: Point<Pixels>, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_img = !self.files.is_empty();
+        div()
+            .id("ctx-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.context_menu_pos = None;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("ctx-card")
+                    .absolute()
+                    .left(pos.x)
+                    .top(pos.y)
+                    .w(px(268.0))
+                    .p_2()
+                    .rounded(px(12.0))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .when(has_img, |d| {
+                        d.child(
+                            menu_row("cm-copy-img", "icons/copy.svg", "Copiar imagen", "Ctrl+Shift+C", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu_pos = None;
+                                    this.copy_current_image(cx);
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-paste", "icons/image.svg", "Pegar imagen", "Ctrl+V", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu_pos = None;
+                                    this.paste_image(cx);
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-path", "icons/folder.svg", "Copiar ruta", "Ctrl+C", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(pb) = this.files.get(this.current) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            pb.to_string_lossy().into_owned(),
+                                        ));
+                                        this.set_toast("Ruta copiada", cx);
+                                    }
+                                    this.context_menu_pos = None;
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-name", "icons/copy.svg", "Copiar nombre", "", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(pb) = this.files.get(this.current) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            file_name_str(pb),
+                                        ));
+                                        this.set_toast("Nombre copiado", cx);
+                                    }
+                                    this.context_menu_pos = None;
+                                })),
+                        )
+                        .child(div().w_full().h(px(1.0)).my_1().bg(rgb(p.border)))
+                        .child(
+                            menu_row("cm-save", "icons/save.svg", "Exportar como...", "Ctrl+S", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu_pos = None;
+                                    this.save_current_as(cx);
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-exp", "icons/folder.svg", "Abrir en Explorador", "", p, false)
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    if let Some(pb) = this.files.get(this.current) {
+                                        reveal_in_explorer(pb);
+                                    }
+                                    this.context_menu_pos = None;
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-cmp", "icons/compare.svg", "Comparar con otra foto...", "V", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_compare_picker(cx);
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-edit", "icons/sliders.svg", "Editor rápido", "E", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.editor_open = !this.editor_open;
+                                    this.context_menu_pos = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().w_full().h(px(1.0)).my_1().bg(rgb(p.border)))
+                        .child(
+                            menu_row("cm-ren", "icons/pencil.svg", "Renombrar...", "F2", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(pb) = this.files.get(this.current) {
+                                        this.rename_text = file_name_str(pb);
+                                        this.rename_open = true;
+                                    }
+                                    this.context_menu_pos = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-move", "icons/folder.svg", "Mover a carpeta...", "", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu_pos = None;
+                                    this.transfer_current(true, cx);
+                                })),
+                        )
+                        .child(
+                            menu_row("cm-copy-dir", "icons/copy.svg", "Copiar a carpeta...", "", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu_pos = None;
+                                    this.transfer_current(false, cx);
+                                })),
+                        )
+                        .child(div().w_full().h(px(1.0)).my_1().bg(rgb(p.border)))
+                        .child(
+                            menu_row("cm-del", "icons/trash.svg", "Enviar a papelera", "Supr", p, true)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu_pos = None;
+                                    this.request_delete(cx);
+                                })),
+                        )
+                    })
+                    .when(!has_img, |d| {
+                        d.child(
+                            menu_row("cm-paste-empty", "icons/image.svg", "Pegar imagen", "Ctrl+V", p, false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.context_menu_pos = None;
+                                    this.paste_image(cx);
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn render_editor_panel(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .top(px(62.0))
+            .right(px(16.0))
+            .w(px(280.0))
+            .p_4()
+            .rounded(px(14.0))
+            .bg(rgb(p.panel))
+            .border_1()
+            .border_color(rgb(p.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(
                 div()
                     .flex()
@@ -646,16 +1420,24 @@ impl RocaVisorGpui {
                     .justify_between()
                     .child(
                         div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.text))
-                            .child("Ajustes"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(svg_icon("icons/sliders.svg", 15.0, p.accent))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.text))
+                                    .child("Editor rápido"),
+                            ),
                     )
                     .child(
                         div()
-                            .id("close-settings")
-                            .w(px(26.0))
-                            .h(px(26.0))
+                            .id("close-editor")
+                            .w(px(24.0))
+                            .h(px(24.0))
                             .rounded(px(6.0))
                             .flex()
                             .items_center()
@@ -663,125 +1445,197 @@ impl RocaVisorGpui {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(p.btn_hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_open = false;
+                                this.editor_open = false;
                                 cx.notify();
                             }))
-                            .child(Self::svg_icon("icons/x.svg", 14.0, p.muted)),
+                            .child(svg_icon("icons/x.svg", 13.0, p.muted)),
                     ),
             )
             .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
+            .child(self.adj_row("Brillo", self.adj.brightness, p, "b", cx))
+            .child(self.adj_row("Contraste", self.adj.contrast, p, "c", cx))
+            .child(self.adj_row("Saturación", self.adj.saturation, p, "s", cx))
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_row()
                     .gap_2()
-                    .child(div().text_xs().text_color(rgb(p.muted)).child("Tema"))
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(
-                                Self::pill_choice(
-                                    "t-warm",
-                                    "Warm Editorial",
-                                    p,
-                                    self.theme == ThemeKind::WarmEditorial,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.theme = ThemeKind::WarmEditorial;
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                Self::pill_choice(
-                                    "t-neon",
-                                    "Cyber Neon",
-                                    p,
-                                    self.theme == ThemeKind::CyberNeon,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.theme = ThemeKind::CyberNeon;
-                                    cx.notify();
-                                })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(div().text_xs().text_color(rgb(p.muted)).child("Borde de foto"))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(
-                                Self::pill_choice(
-                                    "m-none",
-                                    "Sin borde",
-                                    p,
-                                    self.mat == MatKind::None,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mat = MatKind::None;
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                Self::pill_choice(
-                                    "m-white",
-                                    "Blanco",
-                                    p,
-                                    self.mat == MatKind::White,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mat = MatKind::White;
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                Self::pill_choice(
-                                    "m-black",
-                                    "Negro",
-                                    p,
-                                    self.mat == MatKind::Black,
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.mat = MatKind::Black;
-                                    cx.notify();
-                                })),
-                            ),
-                    ),
-            )
-            .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        Self::toggle_row("sw-strip", "Tira de miniaturas", self.show_strip, p)
+                        pill_choice("ed-fh", "Espejo H", p, self.adj.flip_h)
+                            .flex_1()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_strip = !this.show_strip;
+                                this.adj.flip_h = !this.adj.flip_h;
+                                this.rebuild_preview(cx);
+                            })),
+                    )
+                    .child(
+                        pill_choice("ed-fv", "Espejo V", p, self.adj.flip_v)
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adj.flip_v = !this.adj.flip_v;
+                                this.rebuild_preview(cx);
+                            })),
+                    ),
+            )
+            .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        pill_choice("ed-reset", "Restablecer", p, false)
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.adj = ImageAdjustments::default();
+                                this.preview_path = None;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        Self::toggle_row("sw-info", "Panel de información", self.show_info, p)
+                        pill_choice("ed-copy", "Copiar", p, true)
+                            .flex_1()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_info = !this.show_info;
-                                cx.notify();
+                                this.copy_current_image(cx);
+                            })),
+                    )
+                    .child(
+                        pill_choice("ed-save", "Guardar", p, false)
+                            .flex_1()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_current_as(cx);
                             })),
                     ),
             )
+    }
+
+    fn adj_row(
+        &self,
+        label: &'static str,
+        val: f32,
+        p: Palette,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let pct = ((val + 100.0) / 200.0).clamp(0.0, 1.0);
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .text_xs()
+                    .child(div().text_color(rgb(p.muted)).child(label))
+                    .child(
+                        div()
+                            .text_color(rgb(p.text))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{val:+.0}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        pill_choice((key, 0usize), "−", p, false).w(px(28.0)).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                match key {
+                                    "b" => this.adj.brightness = (this.adj.brightness - 15.0).clamp(-100.0, 100.0),
+                                    "c" => this.adj.contrast = (this.adj.contrast - 15.0).clamp(-100.0, 100.0),
+                                    _ => this.adj.saturation = (this.adj.saturation - 20.0).clamp(-100.0, 100.0),
+                                }
+                                this.rebuild_preview(cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(6.0))
+                            .rounded(px(999.0))
+                            .bg(rgb(p.border))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .w(relative(pct))
+                                    .h_full()
+                                    .rounded(px(999.0))
+                                    .bg(rgb(p.accent)),
+                            ),
+                    )
+                    .child(
+                        pill_choice((key, 1usize), "+", p, false).w(px(28.0)).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                match key {
+                                    "b" => this.adj.brightness = (this.adj.brightness + 15.0).clamp(-100.0, 100.0),
+                                    "c" => this.adj.contrast = (this.adj.contrast + 15.0).clamp(-100.0, 100.0),
+                                    _ => this.adj.saturation = (this.adj.saturation + 20.0).clamp(-100.0, 100.0),
+                                }
+                                this.rebuild_preview(cx);
+                            }),
+                        ),
+                    ),
+            )
+    }
+
+    fn render_compare_bar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let b_name = self
+            .compare_path
+            .as_ref()
+            .map(|pb| file_name_str(pb))
+            .unwrap_or_else(|| "Sin elegir".to_string());
+
+        div()
+            .absolute()
+            .top(px(62.0))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded(px(12.0))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_xs().text_color(rgb(p.accent)).child(format!("B: {b_name}")))
+                    .child(
+                        pill_choice(
+                            "cmp-sync",
+                            if self.compare_sync { "Sincr.: Sí" } else { "Sincr.: No" },
+                            p,
+                            self.compare_sync,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.compare_sync = !this.compare_sync;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        pill_choice("cmp-pick", "Elegir B...", p, true)
+                            .on_click(cx.listener(|this, _, _, cx| this.start_compare_picker(cx))),
+                    )
+                    .child(
+                        pill_choice("cmp-exit", "Salir", p, false).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.compare_mode = false;
+                                cx.notify();
+                            },
+                        )),
+                    ),
             )
     }
 
@@ -800,7 +1654,6 @@ impl RocaVisorGpui {
             .and_then(|n| n.to_str())
             .unwrap_or("—")
             .to_string();
-
         let dims_txt = image::image_dimensions(path)
             .map(|(w, h)| format!("{w} × {h} px"))
             .unwrap_or_else(|_| "—".to_string());
@@ -809,7 +1662,8 @@ impl RocaVisorGpui {
             .absolute()
             .top(px(62.0))
             .left(px(16.0))
-            .w(px(290.0))
+            .w(px(310.0))
+            .max_h(px(460.0))
             .p_4()
             .rounded(px(14.0))
             .bg(rgb(p.panel))
@@ -845,10 +1699,11 @@ impl RocaVisorGpui {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(p.btn_hover)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_info = false;
+                                this.config.show_info = false;
+                                this.save_cfg();
                                 cx.notify();
                             }))
-                            .child(Self::svg_icon("icons/x.svg", 13.0, p.muted)),
+                            .child(svg_icon("icons/x.svg", 13.0, p.muted)),
                     ),
             )
             .child(div().w_full().h(px(1.0)).bg(rgb(p.border)))
@@ -863,8 +1718,76 @@ impl RocaVisorGpui {
                     .child(Self::info_row("Formato", ext_upper(path), p))
                     .child(Self::info_row("Tamaño", size_txt, p))
                     .child(Self::info_row("Carpeta", folder_txt, p))
+                    .child(Self::info_row("Rotación", format!("{}°", (self.adj.rotation as u16) * 90), p))
                     .child(Self::info_row("Zoom", format!("{:.0}%", self.zoom_scale * 100.0), p)),
             )
+            .when(self.config.show_metadata, |d| {
+                d.child(div().w_full().h(px(1.0)).my_1().bg(rgb(p.border)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.accent))
+                                    .child("Metadatos"),
+                            )
+                            .when(!self.meta_entries.is_empty(), |hd| {
+                                hd.child(
+                                    div()
+                                        .id("copy-meta")
+                                        .w(px(24.0))
+                                        .h(px(24.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(p.btn_hover)))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let txt = this
+                                                .meta_entries
+                                                .iter()
+                                                .map(|(k, v)| format!("{k}: {v}"))
+                                                .collect::<Vec<_>>()
+                                                .join("\n");
+                                            cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                            this.set_toast("Metadatos copiados", cx);
+                                        }))
+                                        .child(svg_icon("icons/copy.svg", 13.0, p.muted)),
+                                )
+                            }),
+                    )
+                    .child(if self.meta_entries.is_empty() {
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child("Sin metadatos ni comentarios ocultos")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("meta-scroll")
+                            .max_h(px(190.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(self.meta_entries.iter().map(|(k, v)| {
+                                div()
+                                    .text_xs()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_2()
+                                    .child(div().text_color(rgb(p.muted)).child(format!("{k}:")))
+                                    .child(div().text_color(rgb(p.text)).truncate().child(v.clone()))
+                            }))
+                            .into_any_element()
+                    })
+            })
             .into_any_element()
     }
 
@@ -880,7 +1803,7 @@ impl RocaVisorGpui {
     fn render_empty(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex_1()
-            .bg(rgb(p.stage_bg))
+            .bg(rgb(self.canvas_bg_hex(p)))
             .flex()
             .items_center()
             .justify_center()
@@ -897,13 +1820,7 @@ impl RocaVisorGpui {
                     .flex_col()
                     .items_center()
                     .gap_4()
-                    .child(
-                        img("app-icon.png")
-                            .w(px(64.0))
-                            .h(px(64.0))
-                            .rounded(px(16.0))
-                            .shadow_md(),
-                    )
+                    .child(img("app-icon.png").w(px(64.0)).h(px(64.0)).rounded(px(16.0)).shadow_md())
                     .child(
                         div()
                             .text_2xl()
@@ -924,147 +1841,334 @@ impl RocaVisorGpui {
                             .flex_row()
                             .gap_3()
                             .child(
-                                Self::icon_label_btn("empty-open", "icons/image.svg", "Abrir foto", p, true)
+                                icon_label_btn("empty-open", "icons/image.svg", "Abrir foto", p, true)
                                     .on_click(cx.listener(|this, _, _, cx| this.open_file(cx))),
                             )
                             .child(
-                                Self::icon_label_btn("empty-folder", "icons/folder.svg", "Abrir carpeta", p, false)
+                                icon_label_btn("empty-folder", "icons/folder.svg", "Abrir carpeta", p, false)
                                     .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
+                            )
+                            .child(
+                                icon_label_btn("empty-paste", "icons/copy.svg", "Pegar", p, false)
+                                    .on_click(cx.listener(|this, _, _, cx| this.paste_image(cx))),
                             ),
                     ),
             )
     }
 
     fn render_gallery(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let filtered = self.filtered_indices();
+        let search_display = if self.search_query.is_empty() {
+            "Clic y escribe para buscar (nombre / OCR / IA)...".to_string()
+        } else {
+            self.search_query.clone()
+        };
+
         div()
-            .id("gallery-scroll")
             .flex_1()
             .w_full()
-            .bg(rgb(p.stage_bg))
-            .overflow_y_scroll()
-            .p_6()
+            .min_h_0()
+            .bg(rgb(self.canvas_bg_hex(p)))
+            .flex()
+            .flex_col()
+            // Barra de búsqueda, OCR, IA y ordenación
             .child(
                 div()
                     .w_full()
+                    .px_5()
+                    .py_3()
+                    .bg(rgb(p.bar))
+                    .border_b_1()
+                    .border_color(rgb(p.border))
                     .flex()
                     .flex_row()
-                    .flex_wrap()
-                    .gap_4()
-                    .children(self.files.iter().enumerate().map(|(idx, path)| {
-                        let is_active = idx == self.current;
-                        let border = if is_active { p.accent } else { p.border };
-                        let name = file_name_str(path);
-                        let pb = path.clone();
-
+                    .items_center()
+                    .gap_2()
+                    .child(
                         div()
-                            .id(("gal", idx))
-                            .w(px(190.0))
-                            .p_2()
-                            .rounded(px(12.0))
+                            .id("gal-search")
+                            .w(px(280.0))
+                            .h(px(32.0))
+                            .px_3()
+                            .rounded(px(8.0))
                             .bg(rgb(p.panel))
                             .border_1()
-                            .border_color(rgb(border))
-                            .shadow_sm()
-                            .cursor_pointer()
+                            .border_color(rgb(if self.search_focused { p.accent } else { p.border }))
                             .flex()
-                            .flex_col()
+                            .flex_row()
+                            .items_center()
                             .gap_2()
-                            .hover(|s| s.bg(rgb(p.btn_hover)).border_color(rgb(p.accent)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.current = idx;
-                                this.grid_mode = false;
-                                this.zoom_scale = 1.0;
+                            .cursor_text()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.search_focused = true;
                                 cx.notify();
                             }))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(130.0))
-                                    .p_2()
-                                    .rounded(px(8.0))
-                                    .overflow_hidden()
-                                    .bg(rgb(p.bar))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        img(pb)
-                                            .max_w_full()
-                                            .max_h_full()
-                                            .object_fit(ObjectFit::Contain),
-                                    ),
-                            )
+                            .child(svg_icon("icons/search.svg", 14.0, p.muted))
                             .child(
                                 div()
                                     .text_xs()
-                                    .text_color(rgb(if is_active { p.accent } else { p.text }))
+                                    .text_color(rgb(if self.search_query.is_empty() { p.muted } else { p.text }))
                                     .truncate()
-                                    .px_1()
-                                    .child(name),
-                            )
-                    })),
+                                    .child(search_display),
+                            ),
+                    )
+                    .when(!self.search_query.is_empty() || self.ai_filter.is_some(), |d| {
+                        d.child(
+                            pill_choice("gal-clear", "Limpiar", p, false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.search_query.clear();
+                                    this.ai_filter = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
+                    .child(
+                        pill_choice(
+                            "gal-ai-srch",
+                            self.ai_status.as_deref().unwrap_or("Buscar IA").to_string(),
+                            p,
+                            self.ai_filter.is_some(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.start_ai_search(cx))),
+                    )
+                    .child(
+                        pill_choice(
+                            "gal-ocr",
+                            self.ocr_status.as_deref().unwrap_or("Indexar OCR").to_string(),
+                            p,
+                            self.ocr_rx.is_some(),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.start_ocr(cx))),
+                    )
+                    .child(
+                        pill_choice("gal-ai-idx", "Indexar IA", p, self.ai_rx.is_some())
+                            .on_click(cx.listener(|this, _, _, cx| this.start_ai_index(cx))),
+                    )
+                    .child(div().flex_1())
+                    .children([SortMode::Name, SortMode::Date, SortMode::Size].into_iter().enumerate().map(|(si, m)| {
+                        let active = self.sort_mode == m;
+                        pill_choice(("sort", si), m.label(), p, active).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                let asc = if active { !this.sort_asc } else { true };
+                                this.apply_sort(m, asc, cx);
+                            }),
+                        )
+                    }))
+                    .child(
+                        pill_choice("sort-dir", if self.sort_asc { "↑" } else { "↓" }, p, false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let m = this.sort_mode;
+                                this.apply_sort(m, !this.sort_asc, cx);
+                            })),
+                    ),
+            )
+            // Cuadrícula desplazable de tarjetas Contain sin recortar
+            .child(
+                div()
+                    .id("gallery-scroll")
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_4()
+                            .children(filtered.into_iter().map(|idx| {
+                                let path = &self.files[idx];
+                                let is_active = idx == self.current;
+                                let border = if is_active { p.accent } else { p.border };
+                                let name = file_name_str(path);
+                                let pb = path.clone();
+
+                                div()
+                                    .id(("gal", idx))
+                                    .w(px(190.0))
+                                    .p_2()
+                                    .rounded(px(12.0))
+                                    .bg(rgb(p.panel))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .shadow_sm()
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .hover(|s| s.bg(rgb(p.btn_hover)).border_color(rgb(p.accent)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.current = idx;
+                                        this.grid_mode = false;
+                                        this.reset_image_state();
+                                        this.sync_metadata();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(130.0))
+                                            .p_2()
+                                            .rounded(px(8.0))
+                                            .overflow_hidden()
+                                            .bg(rgb(p.bar))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(
+                                                img(pb)
+                                                    .max_w_full()
+                                                    .max_h_full()
+                                                    .object_fit(ObjectFit::Contain),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(if is_active { p.accent } else { p.text }))
+                                            .truncate()
+                                            .px_1()
+                                            .child(name),
+                                    )
+                            })),
+                    ),
             )
     }
 
-    fn render_stage(&self, p: Palette) -> impl IntoElement {
-        let current_path = self.files.get(self.current).cloned();
-        let mat_color = match self.mat {
-            MatKind::None => None,
-            MatKind::White => Some(0xf5f0e8),
-            MatKind::Black => Some(0x0f0e0d),
+    fn render_stage(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_path = self.active_display_path();
+        let mat_color = match self.config.editorial_border {
+            EditorialBorder::None => None,
+            EditorialBorder::White => Some(0xf5f0e8),
+            EditorialBorder::Black => Some(0x0f0e0d),
         };
         let z = self.zoom_scale;
 
         div()
+            .id("stage-canvas")
             .flex_1()
             .w_full()
             .min_w_0()
             .min_h_0()
-            .bg(rgb(p.stage_bg))
+            .bg(rgb(self.canvas_bg_hex(p)))
             .overflow_hidden()
             .p_8()
             .flex()
             .items_center()
             .justify_center()
-            .when_some(current_path, |d, path| {
-                let image_el = if (z - 1.0).abs() < 0.01 {
-                    img(path)
-                        .size_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .object_fit(ObjectFit::Contain)
-                } else {
-                    img(path)
-                        .w(relative(z))
-                        .h(relative(z))
-                        .object_fit(ObjectFit::Contain)
+            .on_mouse_down(MouseButton::Right, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                this.context_menu_pos = Some(ev.position);
+                this.settings_open = false;
+                cx.notify();
+            }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(l) => l.y,
+                    ScrollDelta::Pixels(p) => f32::from(p.y) / 30.0,
                 };
+                if dy.abs() < 0.01 {
+                    return;
+                }
+                let zoom_action = match this.config.wheel_mode {
+                    WheelMode::Zoom => !ev.modifiers.control,
+                    WheelMode::Navigate => ev.modifiers.control,
+                };
+                if zoom_action {
+                    let factor = if dy > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    this.zoom_scale = (this.zoom_scale * factor).clamp(0.25, 4.0);
+                    cx.notify();
+                } else {
+                    this.nav(if dy > 0.0 { -1 } else { 1 }, cx);
+                }
+            }))
+            .when(self.compare_mode, |d| {
+                let pb_b = self.compare_path.clone();
+                let zb = if self.compare_sync { z } else { self.compare_zoom_b };
+                d.child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_row()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(current_path.clone(), |sd, pa| {
+                                    sd.child(
+                                        img(pa)
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    )
+                                }),
+                        )
+                        .child(div().w(px(2.0)).h_full().bg(rgb(p.accent)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .min_h_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when_some(pb_b, |sd, pb| {
+                                    let el = if (zb - 1.0).abs() < 0.01 {
+                                        img(pb).size_full().object_fit(ObjectFit::Contain)
+                                    } else {
+                                        img(pb).w(relative(zb)).h(relative(zb)).object_fit(ObjectFit::Contain)
+                                    };
+                                    sd.child(el)
+                                }),
+                        ),
+                )
+            })
+            .when(!self.compare_mode, |d| {
+                d.when_some(current_path, |d, path| {
+                    let image_el = if (z - 1.0).abs() < 0.01 {
+                        img(path)
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .object_fit(ObjectFit::Contain)
+                    } else {
+                        img(path)
+                            .w(relative(z))
+                            .h(relative(z))
+                            .object_fit(ObjectFit::Contain)
+                    };
 
-                let frame = if let Some(mc) = mat_color {
-                    div()
-                        .size_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .p(px(12.0))
-                        .rounded(px(8.0))
-                        .bg(rgb(mc))
-                        .shadow_lg()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(image_el)
-                } else {
-                    // Sin borde: solo la imagen limpia centrada con aire en los 4 lados
-                    div()
-                        .size_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(image_el)
-                };
-                d.child(frame)
+                    let frame = if let Some(mc) = mat_color {
+                        div()
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(rgb(mc))
+                            .shadow_lg()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(image_el)
+                    } else {
+                        div()
+                            .size_full()
+                            .min_w_0()
+                            .min_h_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(image_el)
+                    };
+                    d.child(frame)
+                })
             })
     }
 
@@ -1076,8 +2180,9 @@ impl RocaVisorGpui {
             .collect();
 
         div()
+            .id("filmstrip")
             .w_full()
-            .h(px(88.0))
+            .h(px(86.0))
             .bg(rgb(p.bar))
             .border_t_1()
             .border_color(rgb(p.border))
@@ -1088,13 +2193,22 @@ impl RocaVisorGpui {
             .justify_center()
             .gap_3()
             .overflow_hidden()
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(l) => l.y,
+                    ScrollDelta::Pixels(p) => f32::from(p.y) / 30.0,
+                };
+                if dy.abs() > 0.01 {
+                    this.nav(if dy > 0.0 { -1 } else { 1 }, cx);
+                }
+            }))
             .children(slice.into_iter().map(|(idx, path)| {
                 let is_active = idx == self.current;
                 let border = if is_active { p.accent } else { p.border };
                 div()
                     .id(("thumb", idx))
                     .w(px(72.0))
-                    .h(px(64.0))
+                    .h(px(62.0))
                     .rounded(px(10.0))
                     .border_2()
                     .border_color(rgb(border))
@@ -1105,7 +2219,8 @@ impl RocaVisorGpui {
                     .hover(|s| s.border_color(rgb(p.accent)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.current = idx;
-                        this.zoom_scale = 1.0;
+                        this.reset_image_state();
+                        this.sync_metadata();
                         cx.notify();
                     }))
                     .child(img(path).w_full().h_full().object_fit(ObjectFit::Cover))
@@ -1156,7 +2271,7 @@ impl RocaVisorGpui {
                     .items_center()
                     .gap_3()
                     .child(
-                        Self::icon_btn("nav-prev", "icons/chevron-left.svg", p, false)
+                        icon_btn("nav-prev", "icons/chevron-left.svg", p, false)
                             .on_click(cx.listener(|this, _, _, cx| this.nav(-1, cx))),
                     )
                     .child(
@@ -1170,7 +2285,7 @@ impl RocaVisorGpui {
                             .child(count_label),
                     )
                     .child(
-                        Self::icon_btn("nav-next", "icons/chevron-right.svg", p, false)
+                        icon_btn("nav-next", "icons/chevron-right.svg", p, false)
                             .on_click(cx.listener(|this, _, _, cx| this.nav(1, cx))),
                     )
                     .when(total > 1, |d| {
@@ -1212,45 +2327,278 @@ impl RocaVisorGpui {
                         )
                     }),
             )
+            .child(div().text_sm().text_color(rgb(p.muted)).child(right_info))
+    }
+
+    fn render_delete_dialog(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self
+            .files
+            .get(self.current)
+            .map(|pb| file_name_str(pb))
+            .unwrap_or_default();
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(p.muted))
-                    .child(right_info),
+                    .w(px(380.0))
+                    .p_6()
+                    .rounded(px(14.0))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child("¿Enviar a la papelera?"),
+                    )
+                    .child(div().text_sm().text_color(rgb(p.muted)).child(name))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                pill_choice("del-cancel", "Cancelar", p, false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.delete_confirm_open = false;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_choice("del-ok", "Enviar a papelera", p, true)
+                                    .bg(rgb(p.danger))
+                                    .border_color(rgb(p.danger))
+                                    .text_color(rgb(0xffffff))
+                                    .on_click(cx.listener(|this, _, _, cx| this.execute_delete(cx))),
+                            ),
+                    ),
             )
+    }
+
+    fn render_rename_dialog(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(400.0))
+                    .p_6()
+                    .rounded(px(14.0))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.text))
+                            .child("Renombrar archivo"),
+                    )
+                    .child(
+                        div()
+                            .h(px(36.0))
+                            .px_3()
+                            .rounded(px(8.0))
+                            .bg(rgb(p.bar))
+                            .border_1()
+                            .border_color(rgb(p.accent))
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .text_color(rgb(p.text))
+                            .child(self.rename_text.clone()),
+                    )
+                    .child(div().text_xs().text_color(rgb(p.muted)).child("Escribe el nombre nuevo y pulsa Enter"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                pill_choice("ren-cancel", "Cancelar", p, false).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.rename_open = false;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                pill_choice("ren-ok", "Renombrar", p, true)
+                                    .on_click(cx.listener(|this, _, _, cx| this.execute_rename(cx))),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_toast(&self, p: Palette) -> impl IntoElement {
+        let Some((msg, _)) = &self.toast else {
+            return div().into_any_element();
+        };
+        div()
+            .absolute()
+            .bottom(px(if self.config.show_filmstrip && !self.grid_mode { 150.0 } else { 64.0 }))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .rounded(px(999.0))
+                    .bg(rgb(p.panel))
+                    .border_1()
+                    .border_color(rgb(p.accent))
+                    .shadow_lg()
+                    .text_sm()
+                    .text_color(rgb(p.text))
+                    .child(msg.clone()),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for RocaVisorGpui {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Palette::for_theme(self.theme);
+        let p = Palette::for_theme(self.config.ui_theme);
 
         div()
             .id("root")
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                match ev.keystroke.key.as_str() {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                // Si está abierto el diálogo de renombrar, captura escritura
+                if this.rename_open {
+                    match key {
+                        "enter" => this.execute_rename(cx),
+                        "escape" => {
+                            this.rename_open = false;
+                            cx.notify();
+                        }
+                        "backspace" => {
+                            this.rename_text.pop();
+                            cx.notify();
+                        }
+                        _ => {
+                            if let Some(ch) = &ev.keystroke.key_char {
+                                if !ev.keystroke.modifiers.control && ch.len() == 1 {
+                                    this.rename_text.push_str(ch);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                // Si el buscador de galería está enfocado, captura escritura
+                if this.grid_mode && this.search_focused {
+                    match key {
+                        "escape" => {
+                            this.search_focused = false;
+                            cx.notify();
+                        }
+                        "enter" => {
+                            this.search_focused = false;
+                            cx.notify();
+                        }
+                        "backspace" => {
+                            this.search_query.pop();
+                            cx.notify();
+                        }
+                        _ => {
+                            if let Some(ch) = &ev.keystroke.key_char {
+                                if !ev.keystroke.modifiers.control {
+                                    this.search_query.push_str(ch);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                let ctrl = ev.keystroke.modifiers.control;
+                let shift = ev.keystroke.modifiers.shift;
+                if ctrl && key == "v" {
+                    this.paste_image(cx);
+                    return;
+                }
+                if ctrl && shift && key == "c" {
+                    this.copy_current_image(cx);
+                    return;
+                }
+                if ctrl && key == "c" {
+                    if let Some(pb) = this.files.get(this.current) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(
+                            pb.to_string_lossy().into_owned(),
+                        ));
+                        this.set_toast("Ruta copiada", cx);
+                    }
+                    return;
+                }
+                if ctrl && key == "s" {
+                    this.save_current_as(cx);
+                    return;
+                }
+
+                match key {
                     "right" | "space" | "pagedown" => this.nav(1, cx),
                     "left" | "pageup" => this.nav(-1, cx),
                     "home" => {
                         if !this.files.is_empty() {
                             this.current = 0;
+                            this.reset_image_state();
+                            this.sync_metadata();
                             cx.notify();
                         }
                     }
                     "end" => {
                         if !this.files.is_empty() {
                             this.current = this.files.len() - 1;
+                            this.reset_image_state();
+                            this.sync_metadata();
                             cx.notify();
                         }
                     }
                     "escape" => {
                         this.settings_open = false;
+                        this.context_menu_pos = None;
+                        this.compare_mode = false;
+                        this.delete_confirm_open = false;
                         cx.notify();
                     }
                     "o" => this.open_file(cx),
                     "t" => {
-                        this.show_strip = !this.show_strip;
+                        this.config.show_filmstrip = !this.config.show_filmstrip;
+                        this.save_cfg();
                         cx.notify();
                     }
                     "g" => {
@@ -1258,18 +2606,47 @@ impl Render for RocaVisorGpui {
                         cx.notify();
                     }
                     "i" => {
-                        this.show_info = !this.show_info;
-                        cx.notify();
-                    }
-                    "m" => {
-                        this.theme = match this.theme {
-                            ThemeKind::WarmEditorial => ThemeKind::CyberNeon,
-                            ThemeKind::CyberNeon => ThemeKind::WarmEditorial,
-                        };
+                        this.config.show_info = !this.config.show_info;
+                        this.save_cfg();
                         cx.notify();
                     }
                     "s" => {
                         this.settings_open = !this.settings_open;
+                        cx.notify();
+                    }
+                    "e" => {
+                        this.editor_open = !this.editor_open;
+                        cx.notify();
+                    }
+                    "v" => this.start_compare_picker(cx),
+                    "r" => {
+                        this.adj.rotation = (this.adj.rotation + 1) % 4;
+                        this.rebuild_preview(cx);
+                    }
+                    "l" => {
+                        this.adj.rotation = (this.adj.rotation + 3) % 4;
+                        this.rebuild_preview(cx);
+                    }
+                    "p" | "f5" => this.toggle_slideshow(cx),
+                    "f11" => {
+                        window.toggle_fullscreen();
+                        this.fullscreen = !this.fullscreen;
+                        cx.notify();
+                    }
+                    "f2" => {
+                        if let Some(pb) = this.files.get(this.current) {
+                            this.rename_text = file_name_str(pb);
+                            this.rename_open = true;
+                            cx.notify();
+                        }
+                    }
+                    "delete" => this.request_delete(cx),
+                    "m" => {
+                        this.config.ui_theme = match this.config.ui_theme {
+                            UiTheme::WarmEditorial => UiTheme::CyberNeon,
+                            UiTheme::CyberNeon => UiTheme::WarmEditorial,
+                        };
+                        this.save_cfg();
                         cx.notify();
                     }
                     _ => {}
@@ -1287,30 +2664,47 @@ impl Render for RocaVisorGpui {
             } else if self.grid_mode {
                 self.render_gallery(p, cx).into_any_element()
             } else {
-                self.render_stage(p).into_any_element()
+                self.render_stage(p, cx).into_any_element()
             })
-            .when(self.show_strip && !self.files.is_empty() && !self.grid_mode, |d| {
+            .when(self.config.show_filmstrip && !self.files.is_empty() && !self.grid_mode, |d| {
                 d.child(self.render_strip(p, cx))
             })
             .child(self.render_bottombar(p, cx))
-            .when(self.show_info && !self.files.is_empty() && !self.grid_mode, |d| {
+            .when(self.compare_mode && !self.grid_mode, |d| {
+                d.child(self.render_compare_bar(p, cx))
+            })
+            .when(self.config.show_info && !self.files.is_empty() && !self.grid_mode, |d| {
                 d.child(self.render_info_card(p, cx))
+            })
+            .when(self.editor_open && !self.files.is_empty() && !self.grid_mode, |d| {
+                d.child(self.render_editor_panel(p, cx))
             })
             .when(self.settings_open, |d| {
                 d.child(self.render_settings_popover(p, cx))
             })
+            .when_some(self.context_menu_pos, |d, pos| {
+                d.child(self.render_context_menu(pos, p, cx))
+            })
+            .when(self.delete_confirm_open, |d| {
+                d.child(self.render_delete_dialog(p, cx))
+            })
+            .when(self.rename_open, |d| {
+                d.child(self.render_rename_dialog(p, cx))
+            })
+            .when(self.toast.is_some(), |d| d.child(self.render_toast(p)))
     }
 }
 
 fn main() {
     let initial = std::env::args_os().nth(1).map(PathBuf::from);
+    let cfg = AppConfig::load();
     Application::with_platform(gpui_platform::current_platform(false))
         .with_assets(EmbeddedAssets)
         .run(move |cx| {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1240.0), px(800.0)),
+                    size(px(cfg.window_width.max(640.0)), px(cfg.window_height.max(420.0))),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
@@ -1322,8 +2716,9 @@ fn main() {
                 ..Default::default()
             };
             let initial_clone = initial.clone();
+            let cfg_clone = cfg.clone();
             cx.open_window(options, move |_window, cx| {
-                cx.new(|cx| RocaVisorGpui::new(cx, initial_clone))
+                cx.new(|cx| RocaVisorGpui::new(cx, initial_clone, cfg_clone))
             })
             .detach();
             cx.activate(true);
