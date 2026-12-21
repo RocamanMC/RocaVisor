@@ -116,8 +116,10 @@ struct RocaVisorGpui {
     pan_b: (f32, f32),
     pan_drag_start: Option<(Point<Pixels>, (f32, f32), bool)>, // (origin, orig_pan, is_b)
     adj: ImageAdjustments,
+    rot_undo: Vec<u8>,
     preview_image: Option<Arc<RenderImage>>,
     editor_src_cache: Option<image::RgbaImage>,
+    last_preview_at: Instant,
     editor_open: bool,
 
     // Comparador lado a lado (V) con textura cacheada en RAM
@@ -211,8 +213,10 @@ impl RocaVisorGpui {
             pan_b: (0.0, 0.0),
             pan_drag_start: None,
             adj: ImageAdjustments::default(),
+            rot_undo: Vec::new(),
             preview_image: None,
             editor_src_cache: None,
+            last_preview_at: Instant::now() - Duration::from_secs(1),
             editor_open: false,
             compare_mode: false,
             compare_path: None,
@@ -339,6 +343,7 @@ impl RocaVisorGpui {
         self.pan_a = (0.0, 0.0);
         self.pan_drag_start = None;
         self.adj = ImageAdjustments::default();
+        self.rot_undo.clear();
         self.preview_image = None;
         self.editor_src_cache = None;
         self.crop_rect = None;
@@ -387,6 +392,15 @@ impl RocaVisorGpui {
         Some((u, v))
     }
 
+    fn rotate_by(&mut self, steps: u8, cx: &mut Context<Self>) {
+        self.rot_undo.push(self.adj.rotation);
+        if self.rot_undo.len() > 32 {
+            self.rot_undo.remove(0);
+        }
+        self.adj.rotation = (self.adj.rotation + steps) % 4;
+        self.rebuild_preview(cx);
+    }
+
     fn undo_last(&mut self, cx: &mut Context<Self>) {
         if self.draw_mode {
             if let Some(st) = self.draw_strokes.pop() {
@@ -399,6 +413,10 @@ impl RocaVisorGpui {
                 self.crop_rect = prev;
                 self.set_toast("Recorte deshecho", cx);
             }
+        } else if let Some(prev_rot) = self.rot_undo.pop() {
+            self.adj.rotation = prev_rot;
+            self.rebuild_preview(cx);
+            self.set_toast("Rotación deshecha", cx);
         }
         cx.notify();
     }
@@ -462,13 +480,15 @@ impl RocaVisorGpui {
         }
         if self.editor_src_cache.is_none() {
             if let Some(path) = self.files.get(self.current) {
-                self.editor_src_cache = load_preview_source_rgba(path, 1280);
+                // 640px max para vista previa instantánea (<2ms) en RAM sin saturar la GPU
+                self.editor_src_cache = load_preview_source_rgba(path, 640);
             }
         }
         if let Some(ref src) = self.editor_src_cache {
             let out = self.adj.apply_to_rgba(src.clone());
             self.preview_image = Some(rgba_to_render_image(out));
         }
+        self.last_preview_at = Instant::now();
         cx.notify();
     }
 
@@ -1041,8 +1061,7 @@ impl RocaVisorGpui {
                         .child(
                             icon_btn("btn-rot", "icons/rotate.svg", p, (self.adj.rotation % 4) != 0)
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.adj.rotation = (this.adj.rotation + 1) % 4;
-                                    this.rebuild_preview(cx);
+                                    this.rotate_by(1, cx);
                                 })),
                         )
                         .child(
@@ -3051,6 +3070,27 @@ impl RocaVisorGpui {
                     .map(ImageSource::Render)
                     .or_else(|| self.compare_path.clone().map(ImageSource::from));
                 let zb = if self.compare_sync { z } else { self.compare_zoom_b };
+                let pad = 32.0_f32;
+                let half_w = ((f32::from(self.last_stage_size.width) - pad * 2.0 - 14.0) * 0.5).max(1.0);
+                let full_h = (f32::from(self.last_stage_size.height) - pad * 2.0).max(1.0);
+                let (rax, ray, raw, rah) =
+                    contain_rect(half_w, full_h, img_dims.0 as f32, img_dims.1 as f32);
+                let zaw = raw * z;
+                let zah = rah * z;
+                let la = rax + pan_a.0 - (zaw - raw) * 0.5;
+                let ta = ray + pan_a.1 - (zah - rah) * 0.5;
+                let b_dims = self
+                    .compare_path
+                    .as_deref()
+                    .and_then(|p| image::image_dimensions(p).ok())
+                    .unwrap_or(img_dims);
+                let (rbx, rby, rbw, rbh) =
+                    contain_rect(half_w, full_h, b_dims.0 as f32, b_dims.1 as f32);
+                let zbw = rbw * zb;
+                let zbh = rbh * zb;
+                let lb = rbx + pan_b.0 - (zbw - rbw) * 0.5;
+                let tb = rby + pan_b.1 - (zbh - rbh) * 0.5;
+
                 d.child(
                     div()
                         .size_full()
@@ -3059,71 +3099,64 @@ impl RocaVisorGpui {
                         .gap_3()
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
+                                .h_full()
                                 .overflow_hidden()
-                                .flex()
-                                .items_center()
-                                .justify_center()
                                 .when_some(current_src.clone(), |sd, pa| {
-                                    let el = if (z - 1.0).abs() < 0.01 {
-                                        img(pa).size_full().ml(px(pan_a.0)).mt(px(pan_a.1)).object_fit(ObjectFit::Contain)
-                                    } else {
-                                        img(pa).w(relative(z)).h(relative(z)).ml(px(pan_a.0)).mt(px(pan_a.1)).object_fit(ObjectFit::Contain)
-                                    };
-                                    sd.child(el)
+                                    sd.child(
+                                        img(pa)
+                                            .absolute()
+                                            .left(px(la))
+                                            .top(px(ta))
+                                            .w(px(zaw))
+                                            .h(px(zah)),
+                                    )
                                 }),
                         )
                         .child(div().w(px(2.0)).h_full().bg(rgb(p.accent)))
                         .child(
                             div()
+                                .relative()
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
+                                .h_full()
                                 .overflow_hidden()
-                                .flex()
-                                .items_center()
-                                .justify_center()
                                 .when_some(b_src, |sd, pb| {
-                                    let el = if (zb - 1.0).abs() < 0.01 {
-                                        img(pb).size_full().ml(px(pan_b.0)).mt(px(pan_b.1)).object_fit(ObjectFit::Contain)
-                                    } else {
-                                        img(pb).w(relative(zb)).h(relative(zb)).ml(px(pan_b.0)).mt(px(pan_b.1)).object_fit(ObjectFit::Contain)
-                                    };
-                                    sd.child(el)
+                                    sd.child(
+                                        img(pb)
+                                            .absolute()
+                                            .left(px(lb))
+                                            .top(px(tb))
+                                            .w(px(zbw))
+                                            .h(px(zbh)),
+                                    )
                                 }),
                         ),
                 )
             })
             .when(!self.compare_mode, |d| {
+                let pad = 32.0_f32;
+                let sw = (f32::from(self.last_stage_size.width) - pad * 2.0).max(1.0);
+                let sh = (f32::from(self.last_stage_size.height) - pad * 2.0).max(1.0);
+                let (rx, ry, rw, rh) =
+                    contain_rect(sw, sh, img_dims.0 as f32, img_dims.1 as f32);
+                let zw = rw * z;
+                let zh = rh * z;
+                let left = pad + rx + pan_a.0 - (zw - rw) * 0.5;
+                let top = pad + ry + pan_a.1 - (zh - rh) * 0.5;
                 d.when_some(current_src, |d, src| {
-                    let image_el = if (z - 1.0).abs() < 0.01 {
+                    d.child(
                         img(src)
-                            .size_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .ml(px(pan_a.0))
-                            .mt(px(pan_a.1))
-                            .object_fit(ObjectFit::Contain)
-                    } else {
-                        img(src)
-                            .w(relative(z))
-                            .h(relative(z))
-                            .ml(px(pan_a.0))
-                            .mt(px(pan_a.1))
-                            .object_fit(ObjectFit::Contain)
-                    };
-
-                    let frame = div()
-                        .size_full()
-                        .min_w_0()
-                        .min_h_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(image_el);
-                    d.child(frame)
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(zw))
+                            .h(px(zh)),
+                    )
                 })
             })
             // Capa de recorte y trazos SIEMPRE encima de la imagen
@@ -3628,9 +3661,11 @@ impl Render for RocaVisorGpui {
                                     'c' => this.adj.contrast = nv,
                                     _ => this.adj.saturation = nv,
                                 }
-                                // Vista previa instantánea en RAM/GPU: cero disco, cero parpadeo
-                                this.rebuild_preview(cx);
-                                return;
+                                // Throttle a ~30 FPS (33ms) + buffer 640px = instantáneo y sin saturar GPU
+                                if this.last_preview_at.elapsed() >= Duration::from_millis(33) {
+                                    this.rebuild_preview(cx);
+                                    return;
+                                }
                             }
                         }
                     }
@@ -3798,14 +3833,8 @@ impl Render for RocaVisorGpui {
                         cx.notify();
                     }
                     "v" => this.start_compare_picker(cx),
-                    "r" => {
-                        this.adj.rotation = (this.adj.rotation + 1) % 4;
-                        this.rebuild_preview(cx);
-                    }
-                    "l" => {
-                        this.adj.rotation = (this.adj.rotation + 3) % 4;
-                        this.rebuild_preview(cx);
-                    }
+                    "r" => this.rotate_by(1, cx),
+                    "l" => this.rotate_by(3, cx),
                     "p" | "f5" => this.toggle_slideshow(cx),
                     "f11" => {
                         window.toggle_fullscreen();
