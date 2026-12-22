@@ -1,5 +1,6 @@
 /target
 /gpui-app/target
+scripts/__pycache__/
 **/*.rs.bk
 *.pdb
 *.log

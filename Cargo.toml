@@ -1,8 +1,12 @@
 [package]
 name = "rocavisor"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Visor de imágenes ultrarrápido y ligero para Windows"
+description = "RocaView Lite - Visor de imágenes ultrarrápido y ligero para Windows"
+
+[[bin]]
+name = "RocaView-Lite"
+path = "src/main.rs"
 
 [dependencies]
 eframe = "0.29"

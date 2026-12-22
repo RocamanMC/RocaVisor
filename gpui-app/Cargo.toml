@@ -1,7 +1,12 @@
 [package]
 name = "rocavisor-gpui"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
+description = "RocaView - Visor de imágenes ultrarrápido para Windows"
+
+[[bin]]
+name = "RocaView"
+path = "src/main.rs"
 
 [dependencies]
 gpui = "0.3"

@@ -33,7 +33,7 @@ fn main() -> eframe::Result<()> {
     let cfg = AppConfig::load();
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("RocaVisor")
+        .with_title("RocaView Lite")
         .with_decorations(false)
         .with_inner_size([cfg.window_width.max(480.0), cfg.window_height.max(320.0)])
         .with_min_inner_size([480.0, 320.0])
@@ -53,7 +53,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "RocaVisor",
+        "RocaView Lite",
         options,
         Box::new(move |cc| Ok(Box::new(RocaVisorApp::new(cc, initial_path, cfg)))),
     )

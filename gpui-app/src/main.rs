@@ -1120,7 +1120,7 @@ impl RocaVisorGpui {
             .files
             .get(self.current)
             .map(|pb| file_name_str(pb))
-            .unwrap_or_else(|| "RocaVisor".to_string());
+            .unwrap_or_else(|| "RocaView".to_string());
 
         div()
             .w_full()
@@ -2747,7 +2747,7 @@ impl RocaVisorGpui {
                             .text_2xl()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.text))
-                            .child("RocaVisor"),
+                            .child("RocaView"),
                     )
                     .child(
                         div()
@@ -4398,7 +4398,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("RocaVisor".into()),
+                    title: Some("RocaView".into()),
                     appears_transparent: true,
                     traffic_light_position: None,
                 }),

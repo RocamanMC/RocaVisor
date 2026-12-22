@@ -774,12 +774,12 @@ impl RocaVisorApp {
             let name = file_name_str(path);
             let slide = if self.slideshow_active { " ▶" } else { "" };
             format!(
-                "{name}  [{}/{}]{slide} — RocaVisor",
+                "{name}  [{}/{}]{slide} — RocaView",
                 self.current_index + 1,
                 self.files.len()
             )
         } else {
-            "RocaVisor".to_string()
+            "RocaView Lite".to_string()
         };
 
         if title != self.last_window_title {
@@ -2760,7 +2760,7 @@ impl RocaVisorApp {
                                 .color(p.accent),
                         );
                     } else {
-                        let mut rt = RichText::new("RocaVisor")
+                        let mut rt = RichText::new("RocaView")
                             .size(if p.is_editorial { 16.0 } else { 13.5 })
                             .color(p.title_color)
                             .strong();
@@ -4825,7 +4825,7 @@ impl RocaVisorApp {
         ui.painter().text(
             center + Vec2::new(0.0, -34.0),
             Align2::CENTER_CENTER,
-            "RocaVisor",
+            "RocaView",
             FontId::proportional(32.0),
             p.title_color,
         );
