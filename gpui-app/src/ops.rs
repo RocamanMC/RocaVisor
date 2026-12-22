@@ -1,12 +1,14 @@
 use std::borrow::Cow;
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::RenderImage;
-use image::{imageops, Frame, RgbaImage};
+use image::codecs::gif::GifDecoder;
+use image::{imageops, AnimationDecoder, DynamicImage, Frame, ImageDecoder, ImageReader, RgbaImage};
 
 use crate::draw::{crop_rgba, rasterize_strokes_onto_rgba, DrawStroke};
 use crate::natural_sort::natural_cmp;
@@ -114,8 +116,98 @@ pub fn rgba_to_render_image(mut rgba: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new([Frame::new(rgba)]))
 }
 
+/// Decodifica cualquier formato soportado (SVG vía `resvg`, HEIC/HEIF/AVIF vía Windows WIC,
+/// y PNG/JPG/WEBP/GIF/BMP/ICO/TIFF/TGA/QOI respetando orientación EXIF).
+pub fn decode_any_image(path: &Path) -> Result<DynamicImage, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "svg" {
+        return decode_svg(path, 2048);
+    }
+
+    if matches!(ext.as_str(), "heic" | "heif" | "avif") {
+        let (w, h, rgba) = crate::wic::decode_with_wic(path)?;
+        let buf = RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("WIC inválido")?;
+        return Ok(DynamicImage::ImageRgba8(buf));
+    }
+
+    let reader = ImageReader::open(path)
+        .map_err(|e| format!("No se pudo abrir: {e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("Formato desconocido: {e}"))?;
+
+    if let Ok(mut decoder) = reader.into_decoder() {
+        let orientation = decoder.orientation().ok();
+        if let Ok(mut dyn_img) = DynamicImage::from_decoder(decoder) {
+            if let Some(o) = orientation {
+                dyn_img.apply_orientation(o);
+            }
+            return Ok(dyn_img);
+        }
+    }
+
+    if let Ok((w, h, rgba)) = crate::wic::decode_with_wic(path) {
+        if let Some(buf) = RgbaImage::from_raw(w as u32, h as u32, rgba) {
+            return Ok(DynamicImage::ImageRgba8(buf));
+        }
+    }
+    Err("No se pudo decodificar la imagen".to_string())
+}
+
+fn decode_svg(path: &Path, max_dim: u32) -> Result<DynamicImage, String> {
+    let data = fs::read(path).map_err(|e| format!("Error leyendo SVG: {e}"))?;
+    let opts = resvg::usvg::Options::default();
+    let tree =
+        resvg::usvg::Tree::from_data(&data, &opts).map_err(|e| format!("SVG inválido: {e}"))?;
+    let size = tree.size();
+    let w = size.width().max(1.0);
+    let h = size.height().max(1.0);
+    let scale = (max_dim as f32 / w.max(h)).clamp(0.05, 4.0);
+    let out_w = (w * scale).round().max(1.0) as u32;
+    let out_h = (h * scale).round().max(1.0) as u32;
+    let mut pixmap =
+        resvg::tiny_skia::Pixmap::new(out_w, out_h).ok_or("No se pudo renderizar SVG")?;
+    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let mut out = pixmap.take();
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3] as u16;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u16 * 255) / a).min(255) as u8;
+            px[1] = ((px[1] as u16 * 255) / a).min(255) as u8;
+            px[2] = ((px[2] as u16 * 255) / a).min(255) as u8;
+        }
+    }
+    let buf = RgbaImage::from_raw(out_w, out_h, out).ok_or("Buffer SVG inválido")?;
+    Ok(DynamicImage::ImageRgba8(buf))
+}
+
+/// Si el archivo es un GIF animado (>1 fotograma), devuelve todos los fotogramas con sus delays.
+pub fn load_gif_frames(path: &Path) -> Option<Vec<(Arc<RenderImage>, Duration)>> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if ext != "gif" {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let decoder = GifDecoder::new(BufReader::new(file)).ok()?;
+    let mut out = Vec::new();
+    for frame_res in decoder.into_frames().take(300) {
+        let Ok(frame) = frame_res else { break };
+        let (numer, denom) = frame.delay().numer_denom_ms();
+        let ms = if denom == 0 { 100 } else { (numer / denom).max(16) };
+        let rgba = frame.into_buffer();
+        out.push((rgba_to_render_image(rgba), Duration::from_millis(ms as u64)));
+    }
+    if out.len() > 1 { Some(out) } else { None }
+}
+
 pub fn load_preview_source_rgba(path: &Path, max_dim: u32) -> Option<RgbaImage> {
-    let dyn_img = image::open(path).ok()?;
+    let dyn_img = decode_any_image(path).ok()?;
     let w = dyn_img.width();
     let h = dyn_img.height();
     let resized = if w > max_dim || h > max_dim {
@@ -136,7 +228,7 @@ pub fn copy_image_to_clipboard_ex(
     strokes: Option<&[DrawStroke]>,
     crop: Option<(f32, f32, f32, f32)>,
 ) -> Result<(), String> {
-    let dyn_img = image::open(path).map_err(|e| format!("Error abriendo imagen: {e}"))?;
+    let dyn_img = decode_any_image(path)?;
     let mut rgba = adj.apply_to_rgba(dyn_img.to_rgba8());
     if let Some(st) = strokes {
         if !st.is_empty() {
@@ -174,7 +266,7 @@ pub fn save_image_as_ex(
     else {
         return Ok(None);
     };
-    let dyn_img = image::open(path).map_err(|e| format!("Error abriendo imagen: {e}"))?;
+    let dyn_img = decode_any_image(path)?;
     let mut rgba = adj.apply_to_rgba(dyn_img.to_rgba8());
     if let Some(st) = strokes {
         if !st.is_empty() {
@@ -199,7 +291,7 @@ pub fn sample_cached_pixel(rgba: &RgbaImage, u: f32, v: f32) -> (u8, u8, u8) {
 }
 
 pub fn load_adjusted_rgba(path: &Path, adj: &ImageAdjustments) -> Option<RgbaImage> {
-    let dyn_img = image::open(path).ok()?;
+    let dyn_img = decode_any_image(path).ok()?;
     Some(adj.apply_to_rgba(dyn_img.to_rgba8()))
 }
 

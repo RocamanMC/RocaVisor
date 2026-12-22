@@ -18,6 +18,9 @@ mod ocr;
 #[path = "../../src/scanner.rs"]
 #[allow(dead_code)]
 mod scanner;
+#[path = "../../src/wic.rs"]
+#[allow(dead_code)]
+mod wic;
 
 mod assets;
 mod cache;
@@ -203,6 +206,10 @@ struct RocaVisorGpui {
     last_stage_origin: Point<Pixels>,
     last_stage_size: Size<Pixels>,
     current_img_dims: (u32, u32),
+    stage_hover_edge: i8, // -1 izquierda, 0 ninguno, 1 derecha
+    gif_frames: Vec<(Arc<RenderImage>, Duration)>,
+    gif_idx: usize,
+    gif_gen: u64,
 }
 
 impl RocaVisorGpui {
@@ -287,6 +294,10 @@ impl RocaVisorGpui {
             last_stage_origin: point(px(0.0), px(52.0)),
             last_stage_size: size(px(1200.0), px(640.0)),
             current_img_dims: (1, 1),
+            stage_hover_edge: 0,
+            gif_frames: Vec::new(),
+            gif_idx: 0,
+            gif_gen: 0,
         };
         if let Some(p) = initial {
             app.load_path(p, cx);
@@ -417,9 +428,78 @@ impl RocaVisorGpui {
         .detach();
     }
 
+    fn start_gif_if_needed(&mut self, cx: &mut Context<Self>) {
+        self.gif_gen = self.gif_gen.wrapping_add(1);
+        self.gif_frames.clear();
+        self.gif_idx = 0;
+        let Some(path) = self.files.get(self.current).cloned() else {
+            return;
+        };
+        let is_gif = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("gif"))
+            .unwrap_or(false);
+        if !is_gif {
+            return;
+        }
+        let gen_id = self.gif_gen;
+        cx.spawn(async move |this, cx| {
+            let frames = cx
+                .background_executor()
+                .spawn(async move { ops::load_gif_frames(&path) })
+                .await;
+            let Some(frames) = frames else {
+                return;
+            };
+            let ok = this
+                .update(cx, |app, cx| {
+                    if app.gif_gen != gen_id {
+                        return false;
+                    }
+                    app.gif_frames = frames;
+                    app.gif_idx = 0;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !ok {
+                return;
+            }
+            loop {
+                let delay = this
+                    .update(cx, |app, _| {
+                        if app.gif_gen != gen_id || app.gif_frames.is_empty() {
+                            return None;
+                        }
+                        Some(app.gif_frames[app.gif_idx % app.gif_frames.len()].1)
+                    })
+                    .ok()
+                    .flatten();
+                let Some(d) = delay else { break };
+                cx.background_executor().timer(d).await;
+                let keep = this
+                    .update(cx, |app, cx| {
+                        if app.gif_gen != gen_id || app.gif_frames.is_empty() {
+                            return false;
+                        }
+                        app.gif_idx = (app.gif_idx + 1) % app.gif_frames.len();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn schedule_preload(&mut self, cx: &mut Context<Self>) {
         self.bg_cache.preload_around(&self.files, self.current);
         self.ensure_bg_poll(cx);
+        self.start_gif_if_needed(cx);
     }
 
     fn request_gallery_thumbs(&mut self, cx: &mut Context<Self>) {
@@ -3143,6 +3223,28 @@ impl RocaVisorGpui {
                         this.pan_a = np;
                     }
                     cx.notify();
+                } else if this.files.len() > 1
+                    && !this.crop_mode
+                    && !this.draw_mode
+                    && !this.compare_mode
+                    && !this.eyedropper_mode
+                {
+                    let rx = f32::from(ev.position.x) - f32::from(this.last_stage_origin.x);
+                    let rw = f32::from(this.last_stage_size.width);
+                    let edge = if rx >= 0.0 && rx <= 72.0 {
+                        -1
+                    } else if rx <= rw && rx >= rw - 72.0 {
+                        1
+                    } else {
+                        0
+                    };
+                    if edge != this.stage_hover_edge {
+                        this.stage_hover_edge = edge;
+                        cx.notify();
+                    }
+                } else if this.stage_hover_edge != 0 {
+                    this.stage_hover_edge = 0;
+                    cx.notify();
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
@@ -3186,16 +3288,39 @@ impl RocaVisorGpui {
                 };
                 if zoom_action {
                     let factor = if dy > 0.0 { 1.18 } else { 1.0 / 1.18 };
+                    let stage_cx = f32::from(this.last_stage_origin.x)
+                        + f32::from(this.last_stage_size.width) * 0.5;
+                    let stage_cy = f32::from(this.last_stage_origin.y)
+                        + f32::from(this.last_stage_size.height) * 0.5;
+                    let anchor_y = f32::from(ev.position.y) - stage_cy;
+
                     if this.compare_mode && !this.compare_sync {
-                        let half_x = f32::from(this.last_stage_origin.x)
-                            + f32::from(this.last_stage_size.width) * 0.5;
-                        if f32::from(ev.position.x) >= half_x {
-                            this.compare_zoom_b = (this.compare_zoom_b * factor).clamp(0.25, 16.0);
+                        let half_w = f32::from(this.last_stage_size.width) * 0.5;
+                        if f32::from(ev.position.x) >= stage_cx {
+                            let old_z = this.compare_zoom_b;
+                            let new_z = (old_z * factor).clamp(0.25, 16.0);
+                            let ratio = new_z / old_z.max(0.001);
+                            let anchor_x = f32::from(ev.position.x) - (stage_cx + half_w * 0.5);
+                            this.pan_b.0 = anchor_x - (anchor_x - this.pan_b.0) * ratio;
+                            this.pan_b.1 = anchor_y - (anchor_y - this.pan_b.1) * ratio;
+                            this.compare_zoom_b = new_z;
                         } else {
-                            this.zoom_scale = (this.zoom_scale * factor).clamp(0.25, 16.0);
+                            let old_z = this.zoom_scale;
+                            let new_z = (old_z * factor).clamp(0.25, 16.0);
+                            let ratio = new_z / old_z.max(0.001);
+                            let anchor_x = f32::from(ev.position.x) - (stage_cx - half_w * 0.5);
+                            this.pan_a.0 = anchor_x - (anchor_x - this.pan_a.0) * ratio;
+                            this.pan_a.1 = anchor_y - (anchor_y - this.pan_a.1) * ratio;
+                            this.zoom_scale = new_z;
                         }
                     } else {
-                        this.zoom_scale = (this.zoom_scale * factor).clamp(0.25, 16.0);
+                        let old_z = this.zoom_scale;
+                        let new_z = (old_z * factor).clamp(0.25, 16.0);
+                        let ratio = new_z / old_z.max(0.001);
+                        let anchor_x = f32::from(ev.position.x) - stage_cx;
+                        this.pan_a.0 = anchor_x - (anchor_x - this.pan_a.0) * ratio;
+                        this.pan_a.1 = anchor_y - (anchor_y - this.pan_a.1) * ratio;
+                        this.zoom_scale = new_z;
                     }
                     cx.notify();
                 } else {
@@ -3287,7 +3412,56 @@ impl RocaVisorGpui {
                 let zh = rh * z;
                 let left = pad + rx + pan_a.0 - (zw - rw) * 0.5;
                 let top = pad + ry + pan_a.1 - (zh - rh) * 0.5;
-                d.when_some(current_src, |d, src| {
+                let anim_src = if !self.gif_frames.is_empty() && self.adj.is_identity() {
+                    Some(ImageSource::Render(
+                        self.gif_frames[self.gif_idx % self.gif_frames.len()].0.clone(),
+                    ))
+                } else {
+                    current_src.clone()
+                };
+                let is_checker = self.config.canvas_bg == CanvasBg::Checker;
+                d.when(is_checker, |d| {
+                    d.child(
+                        canvas(
+                            |bounds, _, _| bounds,
+                            move |bounds, _, window, _| {
+                                let cell = 12.0_f32;
+                                let x0 = f32::from(bounds.origin.x);
+                                let y0 = f32::from(bounds.origin.y);
+                                let w = f32::from(bounds.size.width);
+                                let h = f32::from(bounds.size.height);
+                                window.paint_quad(fill(bounds, rgb(0xcccccc)));
+                                let cols = (w / cell).ceil() as i32;
+                                let rows = (h / cell).ceil() as i32;
+                                for r in 0..rows {
+                                    for c in 0..cols {
+                                        if (r + c) % 2 == 1 {
+                                            let tx = x0 + c as f32 * cell;
+                                            let ty = y0 + r as f32 * cell;
+                                            let tw = cell.min(x0 + w - tx);
+                                            let th = cell.min(y0 + h - ty);
+                                            if tw > 0.0 && th > 0.0 {
+                                                window.paint_quad(fill(
+                                                    Bounds::new(
+                                                        point(px(tx), px(ty)),
+                                                        size(px(tw), px(th)),
+                                                    ),
+                                                    rgb(0x9a9a9a),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(zw))
+                        .h(px(zh)),
+                    )
+                })
+                .when_some(anim_src, |d, src| {
                     d.child(
                         img(src)
                             .absolute()
@@ -3297,6 +3471,112 @@ impl RocaVisorGpui {
                             .h(px(zh)),
                     )
                 })
+            })
+            // Flechas laterales discretas en los bordes al acercar el ratón
+            .when(self.stage_hover_edge == -1 && self.files.len() > 1, |d| {
+                d.child(
+                    div()
+                        .id("edge-prev")
+                        .absolute()
+                        .left(px(14.0))
+                        .top_1_2()
+                        .mt(px(-24.0))
+                        .w(px(40.0))
+                        .h(px(48.0))
+                        .rounded(px(10.0))
+                        .bg(rgba(0x101218cc))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(svg_icon("icons/prev.svg", 18.0, p.text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| this.nav(-1, cx))),
+                )
+            })
+            .when(self.stage_hover_edge == 1 && self.files.len() > 1, |d| {
+                d.child(
+                    div()
+                        .id("edge-next")
+                        .absolute()
+                        .right(px(14.0))
+                        .top_1_2()
+                        .mt(px(-24.0))
+                        .w(px(40.0))
+                        .h(px(48.0))
+                        .rounded(px(10.0))
+                        .bg(rgba(0x101218cc))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child(svg_icon("icons/next.svg", 18.0, p.text))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| this.nav(1, cx))),
+                )
+            })
+            // Minimapa en esquina inferior derecha cuando hay zoom (> 105%)
+            .when(z > 1.05 && !self.compare_mode && current_src.is_some(), |d| {
+                let mm_w = 136.0_f32;
+                let mm_h = 92.0_f32;
+                let pad = 32.0_f32;
+                let sw = (f32::from(self.last_stage_size.width) - pad * 2.0).max(1.0);
+                let sh = (f32::from(self.last_stage_size.height) - pad * 2.0).max(1.0);
+                let (rx, ry, rw, rh) =
+                    contain_rect(sw, sh, img_dims.0 as f32, img_dims.1 as f32);
+                let zw = rw * z;
+                let zh = rh * z;
+                let left = pad + rx + pan_a.0 - (zw - rw) * 0.5;
+                let top = pad + ry + pan_a.1 - (zh - rh) * 0.5;
+
+                let (mx, my, mw, mh) =
+                    contain_rect(mm_w - 8.0, mm_h - 8.0, img_dims.0 as f32, img_dims.1 as f32);
+                let vx0 = ((-left) / zw).clamp(0.0, 1.0);
+                let vy0 = ((-top) / zh).clamp(0.0, 1.0);
+                let vx1 = ((f32::from(self.last_stage_size.width) - left) / zw).clamp(0.0, 1.0);
+                let vy1 = ((f32::from(self.last_stage_size.height) - top) / zh).clamp(0.0, 1.0);
+                let vr_x = 4.0 + mx + vx0 * mw;
+                let vr_y = 4.0 + my + vy0 * mh;
+                let vr_w = ((vx1 - vx0) * mw).max(6.0);
+                let vr_h = ((vy1 - vy0) * mh).max(6.0);
+
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(14.0))
+                        .bottom(px(14.0))
+                        .w(px(mm_w))
+                        .h(px(mm_h))
+                        .rounded(px(8.0))
+                        .bg(rgba(0x0c0c10dd))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .overflow_hidden()
+                        .when_some(current_src.clone(), |md, src| {
+                            md.child(
+                                img(src)
+                                    .absolute()
+                                    .left(px(4.0 + mx))
+                                    .top(px(4.0 + my))
+                                    .w(px(mw))
+                                    .h(px(mh)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(vr_x))
+                                .top(px(vr_y))
+                                .w(px(vr_w))
+                                .h(px(vr_h))
+                                .border_2()
+                                .border_color(rgb(p.accent)),
+                        ),
+                )
             })
             // Capa de recorte y trazos SIEMPRE encima de la imagen
             .child(
@@ -3913,8 +4193,13 @@ impl Render for RocaVisorGpui {
                 }
 
                 match key {
-                    "right" | "space" | "pagedown" => this.nav(1, cx),
-                    "left" | "pageup" => this.nav(-1, cx),
+                    "right" | "space" | "pagedown" | "d" => this.nav(1, cx),
+                    "left" | "pageup" | "a" => this.nav(-1, cx),
+                    "h" => {
+                        this.config.show_hud = !this.config.show_hud;
+                        this.save_cfg();
+                        cx.notify();
+                    }
                     "home" => {
                         if !this.files.is_empty() {
                             this.current = 0;
@@ -4020,7 +4305,14 @@ impl Render for RocaVisorGpui {
             .flex_col()
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
-            .child(self.render_titlebar(p, window, cx))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                if let Some(first) = paths.paths().first().cloned() {
+                    this.load_path(first, cx);
+                }
+            }))
+            .when(self.config.show_hud, |d| {
+                d.child(self.render_titlebar(p, window, cx))
+            })
             .child(if self.files.is_empty() && !self.scanning {
                 self.render_empty(p, cx).into_any_element()
             } else if self.files.is_empty() && self.scanning {
@@ -4055,10 +4347,10 @@ impl Render for RocaVisorGpui {
             } else {
                 self.render_stage(p, cx).into_any_element()
             })
-            .when(self.config.show_filmstrip && !self.files.is_empty() && !self.grid_mode, |d| {
+            .when(self.config.show_filmstrip && !self.files.is_empty() && !self.grid_mode && self.config.show_hud, |d| {
                 d.child(self.render_strip(p, cx))
             })
-            .child(self.render_bottombar(p, cx))
+            .when(self.config.show_hud, |d| d.child(self.render_bottombar(p, cx)))
             .when(self.crop_mode && !self.grid_mode, |d| {
                 d.child(self.render_crop_bar(p, cx))
             })

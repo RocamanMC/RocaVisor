@@ -7,7 +7,7 @@ use std::thread;
 use gpui::RenderImage;
 use image::imageops::FilterType;
 
-use crate::ops::rgba_to_render_image;
+use crate::ops::{decode_any_image, rgba_to_render_image};
 
 const MAX_THUMBS: usize = 300;
 const THUMB_MAX_DIM: u32 = 220;
@@ -33,7 +33,7 @@ pub struct BgImageCache {
 }
 
 fn load_thumb_render(path: &Path) -> Option<Arc<RenderImage>> {
-    let img = image::open(path).ok()?;
+    let img = decode_any_image(path).ok()?;
     let thumb = if img.width() > THUMB_MAX_DIM || img.height() > THUMB_MAX_DIM {
         img.resize(THUMB_MAX_DIM, THUMB_MAX_DIM, FilterType::Triangle)
     } else {
@@ -43,7 +43,7 @@ fn load_thumb_render(path: &Path) -> Option<Arc<RenderImage>> {
 }
 
 fn load_full_render(path: &Path) -> Option<(Arc<RenderImage>, (u32, u32))> {
-    let img = image::open(path).ok()?;
+    let img = decode_any_image(path).ok()?;
     let orig_dims = (img.width(), img.height());
     let fitted = if img.width() > FULL_MAX_DIM || img.height() > FULL_MAX_DIM {
         img.resize(FULL_MAX_DIM, FULL_MAX_DIM, FilterType::Triangle)
