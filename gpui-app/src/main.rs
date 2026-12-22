@@ -20,6 +20,7 @@ mod ocr;
 mod scanner;
 
 mod assets;
+mod cache;
 mod draw;
 mod ops;
 mod theme;
@@ -32,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use ai::{spawn_visual_index, spawn_visual_search, AiEvent};
 use assets::EmbeddedAssets;
+use cache::BgImageCache;
 use config::{AppConfig, CanvasBg, UiTheme, WheelMode};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -43,7 +45,7 @@ use ops::{
     paste_image_from_clipboard, reveal_in_explorer, rgba_to_render_image, sample_cached_pixel,
     save_image_as_ex, sort_files, transfer_file_to_dir, ImageAdjustments, SortMode,
 };
-use scanner::{is_supported_image, spawn_folder_scan, ScanResult};
+use scanner::{spawn_folder_scan, ScanResult};
 use theme::{icon_btn, icon_label_btn, menu_row, pill_choice, svg_icon, toggle_row, Palette};
 
 fn file_name_str(path: &Path) -> String {
@@ -125,12 +127,18 @@ struct RocaVisorGpui {
     last_preview_at: Instant,
     editor_open: bool,
 
-    // Comparador lado a lado (V) con textura cacheada en RAM
+    // Comparador lado a lado (V) con textura y dimensiones cacheadas en RAM
     compare_mode: bool,
     compare_path: Option<PathBuf>,
     compare_image: Option<Arc<RenderImage>>,
+    compare_dims: (u32, u32),
     compare_sync: bool,
     compare_zoom_b: f32,
+
+    // Caché asíncrona en segundo plano: miniaturas reales + precarga ±2
+    bg_cache: BgImageCache,
+    bg_polling: bool,
+    current_file_size: Option<u64>,
 
     // Metadatos ocultos (Info)
     meta_path: Option<PathBuf>,
@@ -227,8 +235,12 @@ impl RocaVisorGpui {
             compare_mode: false,
             compare_path: None,
             compare_image: None,
+            compare_dims: (1, 1),
             compare_sync: false,
             compare_zoom_b: 1.0,
+            bg_cache: BgImageCache::new(),
+            bg_polling: false,
+            current_file_size: None,
             meta_path: None,
             meta_entries: Vec::new(),
             search_query: String::new(),
@@ -314,6 +326,10 @@ impl RocaVisorGpui {
             return;
         };
 
+        // Si cambiamos de carpeta, limpiamos la caché en segundo plano
+        if self.folder.as_ref() != Some(&folder) {
+            self.bg_cache.clear_for_new_folder();
+        }
         // Si abrimos un archivo concreto, lo mostramos al instante sin esperar al escaneo
         self.folder = Some(folder.clone());
         if let Some(ref tf) = target {
@@ -321,6 +337,7 @@ impl RocaVisorGpui {
             self.current = 0;
             self.reset_image_state();
             self.sync_metadata();
+            self.schedule_preload(cx);
         }
         self.scan_id_counter = self.scan_id_counter.wrapping_add(1);
         let id = self.scan_id_counter;
@@ -346,6 +363,10 @@ impl RocaVisorGpui {
                                 .initial_index
                                 .min(app.files.len().saturating_sub(1));
                             app.sync_metadata();
+                            app.schedule_preload(cx);
+                            if app.grid_mode {
+                                app.request_gallery_thumbs(cx);
+                            }
                         }
                         cx.notify();
                         false
@@ -359,6 +380,57 @@ impl RocaVisorGpui {
             }
         })
         .detach();
+    }
+
+    fn ensure_bg_poll(&mut self, cx: &mut Context<Self>) {
+        if self.bg_polling || !self.bg_cache.has_pending() {
+            return;
+        }
+        self.bg_polling = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(24))
+                .await;
+            let keep = this
+                .update(cx, |app, cx| {
+                    let updated = app.bg_cache.drain();
+                    if updated {
+                        if let Some(p) = app.files.get(app.current) {
+                            if let Some((_, dims)) = app.bg_cache.get_full(p) {
+                                app.current_img_dims = dims;
+                            }
+                        }
+                        cx.notify();
+                    }
+                    if app.bg_cache.has_pending() {
+                        true
+                    } else {
+                        app.bg_polling = false;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn schedule_preload(&mut self, cx: &mut Context<Self>) {
+        self.bg_cache.preload_around(&self.files, self.current);
+        self.ensure_bg_poll(cx);
+    }
+
+    fn request_gallery_thumbs(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .filtered_indices()
+            .into_iter()
+            .take(300)
+            .map(|i| self.files[i].clone())
+            .collect();
+        self.bg_cache.request_thumbs(paths);
+        self.ensure_bg_poll(cx);
     }
 
     fn reset_image_state(&mut self) {
@@ -379,9 +451,15 @@ impl RocaVisorGpui {
         self.eyedropper_cache = None;
         self.hovered_color = None;
         if let Some(p) = self.files.get(self.current) {
-            self.current_img_dims = image::image_dimensions(p).unwrap_or((1, 1));
+            if let Some((_, dims)) = self.bg_cache.get_full(p) {
+                self.current_img_dims = dims;
+            } else {
+                self.current_img_dims = image::image_dimensions(p).unwrap_or((1, 1));
+            }
+            self.current_file_size = std::fs::metadata(p).ok().map(|m| m.len());
             self.draw_strokes = self.saved_drawings.get(p).cloned().unwrap_or_default();
         } else {
+            self.current_file_size = None;
             self.draw_strokes.clear();
         }
         self.draw_redo.clear();
@@ -458,6 +536,9 @@ impl RocaVisorGpui {
     }
 
     fn sync_metadata(&mut self) {
+        if !self.config.show_info || !self.config.show_metadata {
+            return;
+        }
         let cur = self.files.get(self.current).cloned();
         if cur != self.meta_path {
             self.meta_entries = cur
@@ -552,6 +633,7 @@ impl RocaVisorGpui {
         self.current = (self.current as isize + delta).rem_euclid(len) as usize;
         self.reset_image_state();
         self.sync_metadata();
+        self.schedule_preload(cx);
         cx.notify();
     }
 
@@ -570,6 +652,7 @@ impl RocaVisorGpui {
             }
         }
         if let Some(chosen) = dlg.pick_file() {
+            self.compare_dims = image::image_dimensions(&chosen).unwrap_or((1, 1));
             self.compare_image = load_render_image(&chosen, 1600);
             self.compare_path = Some(chosen);
             self.compare_mode = true;
@@ -996,6 +1079,9 @@ impl RocaVisorGpui {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.grid_mode = !this.grid_mode;
+                            if this.grid_mode {
+                                this.request_gallery_thumbs(cx);
+                            }
                             cx.notify();
                         })),
                     )
@@ -1161,6 +1247,7 @@ impl RocaVisorGpui {
                         icon_btn("btn-info", "icons/info.svg", p, self.config.show_info).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.config.show_info = !this.config.show_info;
+                                this.sync_metadata();
                                 this.save_cfg();
                                 cx.notify();
                             }),
@@ -1354,6 +1441,7 @@ impl RocaVisorGpui {
                                 toggle_row("sw-info", "Panel de información (I)", self.config.show_info, p)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.config.show_info = !this.config.show_info;
+                                        this.sync_metadata();
                                         this.save_cfg();
                                         cx.notify();
                                     })),
@@ -1362,6 +1450,7 @@ impl RocaVisorGpui {
                                 toggle_row("sw-meta", "Metadatos ocultos en Info", self.config.show_metadata, p)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.config.show_metadata = !this.config.show_metadata;
+                                        this.sync_metadata();
                                         this.save_cfg();
                                         cx.notify();
                                     })),
@@ -2354,10 +2443,9 @@ impl RocaVisorGpui {
         let Some(path) = self.files.get(self.current) else {
             return div().into_any_element();
         };
-        let meta = std::fs::metadata(path).ok();
-        let size_txt = meta
-            .as_ref()
-            .map(|m| format_bytes(m.len()))
+        let size_txt = self
+            .current_file_size
+            .map(format_bytes)
             .unwrap_or_else(|| "—".to_string());
         let folder_txt = path
             .parent()
@@ -2365,9 +2453,11 @@ impl RocaVisorGpui {
             .and_then(|n| n.to_str())
             .unwrap_or("—")
             .to_string();
-        let dims_txt = image::image_dimensions(path)
-            .map(|(w, h)| format!("{w} × {h} px"))
-            .unwrap_or_else(|_| "—".to_string());
+        let dims_txt = if self.current_img_dims.0 > 1 || self.current_img_dims.1 > 1 {
+            format!("{} × {} px", self.current_img_dims.0, self.current_img_dims.1)
+        } else {
+            "—".to_string()
+        };
 
         div()
             .id("info-card")
@@ -2735,7 +2825,7 @@ impl RocaVisorGpui {
                                 let is_active = idx == self.current;
                                 let border = if is_active { p.accent } else { p.border };
                                 let name = file_name_str(path);
-                                let pb = path.clone();
+                                let thumb = self.bg_cache.get_thumb(path);
 
                                 div()
                                     .id(("gal", idx))
@@ -2758,6 +2848,7 @@ impl RocaVisorGpui {
                                         this.grid_mode = false;
                                         this.reset_image_state();
                                         this.sync_metadata();
+                                        this.schedule_preload(cx);
                                         cx.notify();
                                     }))
                                     .child(
@@ -2772,12 +2863,14 @@ impl RocaVisorGpui {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(
-                                                img(pb)
-                                                    .max_w_full()
-                                                    .max_h_full()
-                                                    .object_fit(ObjectFit::Contain),
-                                            ),
+                                            .when_some(thumb, |d, t| {
+                                                d.child(
+                                                    img(ImageSource::Render(t))
+                                                        .max_w_full()
+                                                        .max_h_full()
+                                                        .object_fit(ObjectFit::Contain),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -2797,7 +2890,14 @@ impl RocaVisorGpui {
             .preview_image
             .clone()
             .map(ImageSource::Render)
-            .or_else(|| self.files.get(self.current).cloned().map(ImageSource::from));
+            .or_else(|| {
+                self.files.get(self.current).and_then(|cp| {
+                    self.bg_cache
+                        .get_full(cp)
+                        .map(|(img, _)| ImageSource::Render(img))
+                        .or_else(|| Some(ImageSource::from(cp.clone())))
+                })
+            });
         let z = self.zoom_scale;
         let pan_a = self.pan_a;
         let pan_b = if self.compare_sync { self.pan_a } else { self.pan_b };
@@ -3118,11 +3218,11 @@ impl RocaVisorGpui {
                 let zah = rah * z;
                 let la = rax + pan_a.0 - (zaw - raw) * 0.5;
                 let ta = ray + pan_a.1 - (zah - rah) * 0.5;
-                let b_dims = self
-                    .compare_path
-                    .as_deref()
-                    .and_then(|p| image::image_dimensions(p).ok())
-                    .unwrap_or(img_dims);
+                let b_dims = if self.compare_dims.0 > 1 || self.compare_dims.1 > 1 {
+                    self.compare_dims
+                } else {
+                    img_dims
+                };
                 let (rbx, rby, rbw, rbh) =
                     contain_rect(half_w, full_h, b_dims.0 as f32, b_dims.1 as f32);
                 let zbw = rbw * zb;
@@ -3379,6 +3479,7 @@ impl RocaVisorGpui {
             .children(slice.into_iter().map(|(idx, path)| {
                 let is_active = idx == self.current;
                 let border = if is_active { p.accent } else { p.border };
+                let thumb = self.bg_cache.get_thumb(&path);
                 div()
                     .id(("thumb", idx))
                     .w(px(72.0))
@@ -3395,9 +3496,17 @@ impl RocaVisorGpui {
                         this.current = idx;
                         this.reset_image_state();
                         this.sync_metadata();
+                        this.schedule_preload(cx);
                         cx.notify();
                     }))
-                    .child(img(path).w_full().h_full().object_fit(ObjectFit::Cover))
+                    .when_some(thumb, |d, t| {
+                        d.child(
+                            img(ImageSource::Render(t))
+                                .w_full()
+                                .h_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    })
             }))
     }
 
@@ -3811,6 +3920,7 @@ impl Render for RocaVisorGpui {
                             this.current = 0;
                             this.reset_image_state();
                             this.sync_metadata();
+                            this.schedule_preload(cx);
                             cx.notify();
                         }
                     }
@@ -3819,6 +3929,7 @@ impl Render for RocaVisorGpui {
                             this.current = this.files.len() - 1;
                             this.reset_image_state();
                             this.sync_metadata();
+                            this.schedule_preload(cx);
                             cx.notify();
                         }
                     }
@@ -3856,10 +3967,14 @@ impl Render for RocaVisorGpui {
                     }
                     "g" => {
                         this.grid_mode = !this.grid_mode;
+                        if this.grid_mode {
+                            this.request_gallery_thumbs(cx);
+                        }
                         cx.notify();
                     }
                     "i" => {
                         this.config.show_info = !this.config.show_info;
+                        this.sync_metadata();
                         this.save_cfg();
                         cx.notify();
                     }
