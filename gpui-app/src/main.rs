@@ -43,7 +43,7 @@ use ops::{
     paste_image_from_clipboard, reveal_in_explorer, rgba_to_render_image, sample_cached_pixel,
     save_image_as_ex, sort_files, transfer_file_to_dir, ImageAdjustments, SortMode,
 };
-use scanner::is_supported_image;
+use scanner::{is_supported_image, spawn_folder_scan, ScanResult};
 use theme::{icon_btn, icon_label_btn, menu_row, pill_choice, svg_icon, toggle_row, Palette};
 
 fn file_name_str(path: &Path) -> String {
@@ -101,6 +101,9 @@ struct RocaVisorGpui {
     folder: Option<PathBuf>,
     files: Vec<PathBuf>,
     current: usize,
+    scanning: bool,
+    scan_id_counter: u64,
+    scan_rx: Option<Receiver<ScanResult>>,
 
     // UI overlays
     settings_open: bool,
@@ -202,6 +205,9 @@ impl RocaVisorGpui {
             folder: None,
             files: Vec::new(),
             current: 0,
+            scanning: false,
+            scan_id_counter: 0,
+            scan_rx: None,
             settings_open: false,
             grid_mode: false,
             context_menu_pos: None,
@@ -271,7 +277,7 @@ impl RocaVisorGpui {
             current_img_dims: (1, 1),
         };
         if let Some(p) = initial {
-            app.load_path(p);
+            app.load_path(p, cx);
         }
         app
     }
@@ -299,7 +305,7 @@ impl RocaVisorGpui {
         .detach();
     }
 
-    fn load_path(&mut self, path: PathBuf) {
+    fn load_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let (folder, target) = if path.is_dir() {
             (path, None)
         } else if let Some(parent) = path.parent() {
@@ -308,32 +314,51 @@ impl RocaVisorGpui {
             return;
         };
 
-        let mut files: Vec<PathBuf> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&folder) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if is_supported_image(&p)
-                    && e.file_type().map(|t| t.is_file()).unwrap_or(false)
-                {
-                    files.push(p);
-                }
-            }
+        // Si abrimos un archivo concreto, lo mostramos al instante sin esperar al escaneo
+        self.folder = Some(folder.clone());
+        if let Some(ref tf) = target {
+            self.files = vec![tf.clone()];
+            self.current = 0;
+            self.reset_image_state();
+            self.sync_metadata();
         }
-        sort_files(&mut files, self.sort_mode, self.sort_asc);
-        let initial_idx = target
-            .and_then(|t| {
-                let tl = t.to_string_lossy().to_lowercase();
-                files
-                    .iter()
-                    .position(|p| p.to_string_lossy().to_lowercase() == tl)
-            })
-            .unwrap_or(0);
+        self.scan_id_counter = self.scan_id_counter.wrapping_add(1);
+        let id = self.scan_id_counter;
+        self.scan_rx = Some(spawn_folder_scan(folder, target, id));
+        self.scanning = true;
+        cx.notify();
 
-        self.folder = Some(folder);
-        self.files = files;
-        self.current = initial_idx;
-        self.reset_image_state();
-        self.sync_metadata();
+        // Sondeo ligero en segundo plano hasta que termine el escaneo
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let keep = this
+                .update(cx, |app, cx| {
+                    let result = app.scan_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+                    if let Some(res) = result {
+                        app.scan_rx = None;
+                        app.scanning = false;
+                        if res.scan_id == app.scan_id_counter {
+                            app.folder = Some(res.folder);
+                            app.files = res.files;
+                            app.current = res
+                                .initial_index
+                                .min(app.files.len().saturating_sub(1));
+                            app.sync_metadata();
+                        }
+                        cx.notify();
+                        false
+                    } else {
+                        app.scanning
+                    }
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
     }
 
     fn reset_image_state(&mut self) {
@@ -502,7 +527,7 @@ impl RocaVisorGpui {
             )
             .pick_file()
         {
-            self.load_path(file);
+            self.load_path(file, cx);
             self.settings_open = false;
             self.context_menu_pos = None;
             cx.notify();
@@ -511,7 +536,7 @@ impl RocaVisorGpui {
 
     fn open_folder(&mut self, cx: &mut Context<Self>) {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            self.load_path(dir);
+            self.load_path(dir, cx);
             self.settings_open = false;
             self.context_menu_pos = None;
             cx.notify();
@@ -605,7 +630,7 @@ impl RocaVisorGpui {
     fn paste_image(&mut self, cx: &mut Context<Self>) {
         match paste_image_from_clipboard() {
             Ok(p) => {
-                self.load_path(p);
+                self.load_path(p, cx);
                 self.set_toast("Imagen pegada desde el portapapeles", cx);
             }
             Err(e) => self.set_toast(e, cx),
@@ -1236,6 +1261,7 @@ impl RocaVisorGpui {
                     .flex()
                     .flex_col()
                     .gap_2p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -1676,6 +1702,7 @@ impl RocaVisorGpui {
             .flex()
             .flex_col()
             .gap_3()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
                     .id("editor-drag-hdr")
@@ -1839,6 +1866,7 @@ impl RocaVisorGpui {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
                                     let ch = key.chars().next().unwrap_or('b');
                                     this.panel_drag =
                                         Some((PanelDrag::EditorSlide(ch), ev.position, (0.0, 0.0)));
@@ -1934,6 +1962,7 @@ impl RocaVisorGpui {
             .justify_center()
             .child(
                 div()
+                    .id("crop-bar-card")
                     .px_3()
                     .py_2()
                     .rounded(px(12.0))
@@ -1945,6 +1974,7 @@ impl RocaVisorGpui {
                     .flex_row()
                     .items_center()
                     .gap_1p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(aspects.into_iter().enumerate().map(|(i, asp)| {
                         pill_choice(("asp", i), asp.label(), p, self.crop_aspect == asp).on_click(
                             cx.listener(move |this, _, _, cx| {
@@ -2002,6 +2032,7 @@ impl RocaVisorGpui {
             .justify_center()
             .child(
                 div()
+                    .id("draw-bar-card")
                     .px_3()
                     .py_2()
                     .rounded(px(12.0))
@@ -2013,6 +2044,7 @@ impl RocaVisorGpui {
                     .flex_row()
                     .items_center()
                     .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // 6 iconos SVG nítidos: Lápiz, Línea, Flecha, Rectángulo, Goma y Cuentagotas
                     .children(tools.into_iter().enumerate().map(|(i, (icon, tool))| {
                         icon_btn(
@@ -2357,7 +2389,8 @@ impl RocaVisorGpui {
             .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
                     this.panel_drag = Some((PanelDrag::InfoMove, ev.position, this.info_pos));
                 }),
             )
@@ -3029,6 +3062,12 @@ impl RocaVisorGpui {
                 }
                 if this.draw_active {
                     this.draw_active = false;
+                    // Descartar trazos fantasma de 1 solo punto (clics accidentales)
+                    if let Some(last) = this.draw_strokes.last() {
+                        if last.points.len() < 2 {
+                            this.draw_strokes.pop();
+                        }
+                    }
                     this.save_current_strokes();
                     cx.notify();
                 }
@@ -3867,8 +3906,35 @@ impl Render for RocaVisorGpui {
             .bg(rgb(p.bg))
             .text_color(rgb(p.text))
             .child(self.render_titlebar(p, window, cx))
-            .child(if self.files.is_empty() {
+            .child(if self.files.is_empty() && !self.scanning {
                 self.render_empty(p, cx).into_any_element()
+            } else if self.files.is_empty() && self.scanning {
+                div()
+                    .flex_1()
+                    .w_full()
+                    .bg(rgb(self.canvas_bg_hex(p)))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .rounded(px(999.0))
+                            .border_4()
+                            .border_color(rgb(p.accent))
+                            .shadow_md(),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.text))
+                            .child("Cargando carpeta..."),
+                    )
+                    .into_any_element()
             } else if self.grid_mode {
                 self.render_gallery(p, cx).into_any_element()
             } else {
