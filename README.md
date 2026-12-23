@@ -6,7 +6,7 @@
   <p>
     <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=flat-square&logo=windows" alt="Windows 10/11" />
     <img src="https://img.shields.io/badge/Rust-Native-dea584?style=flat-square&logo=rust" alt="Rust" />
-    <img src="https://img.shields.io/badge/Ediciones-Principal%20(GPUI)%20%2B%20Lite%20(egui)-d97706?style=flat-square" alt="Ediciones" />
+    <img src="https://img.shields.io/badge/Ediciones-Principal%20(GPUI)%20%2B%20Lite%20(egui)-1ef09a?style=flat-square" alt="Ediciones" />
   </p>
 </div>
 
@@ -45,10 +45,10 @@ Ambas ediciones pertenecen a **RocaView** y comparten casi todas las funciones. 
   - **Cuentagotas en vivo (`Q`)**: lectura instantánea `#HEX` / `rgb(...)` al pasar el cursor.
   - **Editor rápido (`E`)**: brillo, contraste, saturación y espejo H/V en tiempo real en memoria.
   - **Comparador lado a lado (`V`)**: compara dos fotos con zoom y paneo sincronizados opcionales.
-- **Galería inteligente (`G`)**: cuadrícula con buscador por nombre, indexado **OCR** de texto dentro de imágenes y búsqueda visual (**IA**), además de ordenación por nombre, fecha o tamaño.
+- **Galería (`G`)**: cuadrícula de miniaturas con buscador por nombre y ordenación por nombre, fecha o tamaño.
 - **Metadatos ocultos (`I`)**: inspector de tags **EXIF**, comentarios **JPEG/GIF** y bloques **PNG** (`tEXt`, `iTXt`, `zTXt`, `tIME`) con copia rápida.
 - **Gestión directa de archivos**: copiar/pegar imagen (`Ctrl+Shift+C` / `Ctrl+V`), copiar ruta/nombre, renombrar (`F2`), mover/copiar a carpeta, mostrar en Explorador y enviar a la papelera (`Supr`).
-- **Temas**: **Warm Editorial** y **Cyber Neon** intercambiables en vivo desde **Ajustes (`S`)**.
+- **6 Temas con icono dinámico**: **Esmeralda** (por defecto), **Ámbar**, **Neón**, **Carmesí**, **Amatista** y **Oro** intercambiables en vivo desde **Ajustes (`S`)**, adaptando también el icono de la ventana y barra de tareas.
 
 ---
 
