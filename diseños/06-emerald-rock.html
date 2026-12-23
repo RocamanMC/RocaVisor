@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RocaView — Tema Emerald Rock</title>
+  <style>
+    :root {
+      --bg: #141311;
+      --bar: #1b1917;
+      --panel: #211e1b;
+      --stage: #171513;
+      --border: #332f2b;
+      --text: #f3f1ed;
+      --muted: #9e988e;
+      --emerald: #1ef09a;
+      --lime: #9ae622;
+      --btn-bg: #262320;
+      --btn-hover: #302c28;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      color: var(--text);
+      font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+      overflow: hidden;
+    }
+
+    /* Barra superior unificada estilo RocaView GPUI */
+    .topbar {
+      height: 52px;
+      padding: 0 14px;
+      background: var(--bar);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .left, .right { display: flex; align-items: center; gap: 6px; }
+    .app-icon {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      margin-right: 4px;
+      object-fit: cover;
+      background: #1b1917;
+      border: 1px solid var(--border);
+    }
+    .btn {
+      height: 32px;
+      padding: 0 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--btn-bg);
+      color: var(--text);
+      font-size: 12.5px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    .btn:hover { background: var(--btn-hover); border-color: #49433d; }
+    .btn.active {
+      background: linear-gradient(135deg, var(--emerald), var(--lime));
+      color: #0d1610;
+      font-weight: 600;
+      border-color: transparent;
+      box-shadow: 0 0 14px rgba(30, 240, 154, 0.28);
+    }
+    .icon-btn {
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      justify-content: center;
+    }
+    .sep {
+      width: 1px;
+      height: 20px;
+      background: var(--border);
+      margin: 0 4px;
+    }
+    .filename {
+      font-size: 13px;
+      color: var(--text);
+      font-weight: 500;
+    }
+    .win-controls { display: flex; gap: 2px; margin-left: 6px; }
+    .win-btn {
+      width: 32px; height: 28px; border: none; background: transparent;
+      color: var(--muted); border-radius: 6px; cursor: pointer; font-size: 13px;
+    }
+    .win-btn:hover { background: var(--btn-hover); color: var(--text); }
+    .win-btn.close:hover { background: #dc2626; color: #fff; }
+
+    /* Lienzo principal */
+    .stage {
+      flex: 1;
+      background: radial-gradient(circle at 50% 45%, #1f1d1a 0%, var(--stage) 75%);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 26px;
+      position: relative;
+    }
+    .photo {
+      width: min(860px, 84vw);
+      height: min(56vh, 470px);
+      border-radius: 6px;
+      overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+    .photo svg { width: 100%; height: 100%; display: block; }
+
+    /* Tira de miniaturas */
+    .strip {
+      height: 84px;
+      background: var(--bar);
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 0 16px;
+    }
+    .thumb {
+      width: 72px;
+      height: 60px;
+      border-radius: 7px;
+      overflow: hidden;
+      border: 1.5px solid var(--border);
+      opacity: 0.72;
+      cursor: pointer;
+    }
+    .thumb.active {
+      border: 2px solid var(--emerald);
+      box-shadow: 0 0 12px rgba(30, 240, 154, 0.35);
+      opacity: 1;
+    }
+    .thumb svg { width: 100%; height: 100%; display: block; }
+
+    /* Barra inferior */
+    .bottombar {
+      height: 46px;
+      padding: 0 16px;
+      background: var(--bar);
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .nav-group { display: flex; align-items: center; gap: 10px; }
+    .scrubber {
+      width: 190px;
+      height: 5px;
+      background: #2f2b27;
+      border-radius: 99px;
+      position: relative;
+    }
+    .scrubber-fill {
+      width: 34%;
+      height: 100%;
+      border-radius: 99px;
+      background: linear-gradient(90deg, var(--emerald), var(--lime));
+    }
+    .scrubber-knob {
+      position: absolute;
+      left: 34%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      width: 13px;
+      height: 13px;
+      border-radius: 50%;
+      background: var(--lime);
+      border: 2px solid #141311;
+      box-shadow: 0 0 8px rgba(154, 230, 34, 0.65);
+    }
+    .meta {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-variant-numeric: tabular-nums;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 99px;
+      background: rgba(30, 240, 154, 0.12);
+      color: var(--emerald);
+      border: 1px solid rgba(30, 240, 154, 0.28);
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="left">
+      <svg class="app-icon" viewBox="0 0 64 64">
+        <rect width="64" height="64" rx="14" fill="#1b1917"/>
+        <path d="M12 22 V14 H20 M44 14 H52 V22 M12 42 V50 H20 M44 50 H52 V42" fill="none" stroke="#22e58a" stroke-width="3.5" stroke-linecap="round"/>
+        <polygon points="16,44 32,20 48,44" fill="#1ef09a" opacity="0.85"/>
+        <polygon points="24,44 38,26 50,44" fill="#9ae622" opacity="0.8"/>
+      </svg>
+      <button class="btn">Abrir</button>
+      <button class="btn">Carpeta</button>
+      <button class="btn">Galería</button>
+      <button class="btn active">Miniaturas</button>
+    </div>
+
+    <div class="filename">01_Atardecer_Sierra.png</div>
+
+    <div class="right">
+      <button class="btn icon-btn" title="Alejar">−</button>
+      <button class="btn icon-btn" title="Ajustar">⤢</button>
+      <button class="btn icon-btn" title="Acercar">+</button>
+      <button class="btn icon-btn" title="Rotar">↻</button>
+      <button class="btn icon-btn" title="Recortar">✂</button>
+      <button class="btn icon-btn" title="Pincel">✎</button>
+      <button class="btn icon-btn" title="Cuentagotas">💧</button>
+      <button class="btn icon-btn" title="Info">i</button>
+      <button class="btn icon-btn" title="Ajustes">⚙</button>
+      <div class="sep"></div>
+      <div class="win-controls">
+        <button class="win-btn">—</button>
+        <button class="win-btn">□</button>
+        <button class="win-btn close">×</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="stage">
+    <div class="photo">
+      <svg viewBox="0 0 800 450" preserveAspectRatio="xMidYMid slice">
+        <defs>
+          <linearGradient id="sky" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#0f3d2e"/>
+            <stop offset="50%" stop-color="#196b52"/>
+            <stop offset="100%" stop-color="#1b1917"/>
+          </linearGradient>
+        </defs>
+        <rect width="800" height="450" fill="url(#sky)"/>
+        <circle cx="560" cy="145" r="54" fill="#9ae622" opacity="0.25"/>
+        <path d="M0 300 Q200 220 420 290 T800 260 L800 450 L0 450 Z" fill="#182b24"/>
+        <path d="M0 355 Q260 300 540 350 T800 325 L800 450 L0 450 Z" fill="#111915"/>
+      </svg>
+    </div>
+  </main>
+
+  <section class="strip">
+    <div class="thumb active">
+      <svg viewBox="0 0 80 60"><rect width="80" height="60" fill="#196b52"/><path d="M0 42 L35 20 L80 42 V60 H0 Z" fill="#111915"/></svg>
+    </div>
+    <div class="thumb">
+      <svg viewBox="0 0 80 60"><rect width="80" height="60" fill="#1e3a5f"/><path d="M0 44 L45 24 L80 44 V60 H0 Z" fill="#0f172a"/></svg>
+    </div>
+    <div class="thumb">
+      <svg viewBox="0 0 80 60"><rect width="80" height="60" fill="#2d1f3d"/><path d="M0 40 L28 22 L80 46 V60 H0 Z" fill="#14111a"/></svg>
+    </div>
+    <div class="thumb">
+      <svg viewBox="0 0 80 60"><rect width="80" height="60" fill="#3a2c1c"/><path d="M0 45 L50 18 L80 42 V60 H0 Z" fill="#1c1917"/></svg>
+    </div>
+  </section>
+
+  <footer class="bottombar">
+    <div class="nav-group">
+      <button class="btn icon-btn">‹</button>
+      <span>2 de 14</span>
+      <button class="btn icon-btn">›</button>
+      <div class="scrubber">
+        <div class="scrubber-fill"></div>
+        <div class="scrubber-knob"></div>
+      </div>
+    </div>
+    <div class="meta">
+      <span class="badge">Emerald Rock</span>
+      <span>1920 × 1080 · PNG · 1.4 MB · 100%</span>
+    </div>
+  </footer>
+</body>
+</html>

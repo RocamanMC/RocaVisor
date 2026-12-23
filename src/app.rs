@@ -109,6 +109,28 @@ struct ThemePalette {
 impl ThemePalette {
     fn from_theme(theme: UiTheme) -> Self {
         match theme {
+            UiTheme::EmeraldRock => Self {
+                is_editorial: false,
+                bar_bg: Color32::from_rgb(20, 19, 17),         // #141311
+                panel_bg: Color32::from_rgb(27, 25, 23),       // #1b1917
+                accent: Color32::from_rgb(30, 240, 154),       // #1ef09a
+                accent_text: Color32::from_rgb(13, 21, 16),    // #0d1510
+                bar_top_border: Color32::from_rgb(51, 47, 43), // #332f2b
+                bar_bottom_border: Color32::from_rgb(51, 47, 43),
+                btn_bg: Color32::from_rgb(36, 33, 30),         // #24211e
+                btn_border: Color32::from_rgb(51, 47, 43),     // #332f2b
+                btn_text: Color32::from_rgb(242, 240, 236),    // #f2f0ec
+                btn_rounding: 7.0,
+                title_color: Color32::from_rgb(242, 240, 236), // #f2f0ec
+                stat_color: Color32::from_rgb(161, 155, 147),  // #a19b93
+                scrubber_track: Color32::from_rgb(51, 47, 43), // #332f2b
+                scrubber_knob: Color32::from_rgb(30, 240, 154),
+                frame_mat: None,
+                frame_border: Color32::from_rgb(51, 47, 43),
+                top_bar_h: 56.0,
+                bottom_bar_h: 46.0,
+                canvas_bg_flat: Color32::from_rgb(27, 25, 23), // #1b1917
+            },
             UiTheme::WarmEditorial => Self {
                 is_editorial: true,
                 bar_bg: Color32::from_rgb(23, 20, 18),       // #171412
@@ -152,6 +174,72 @@ impl ThemePalette {
                 top_bar_h: 56.0,
                 bottom_bar_h: 46.0,
                 canvas_bg_flat: Color32::from_rgb(7, 7, 18),
+            },
+            UiTheme::CrimsonVelvet => Self {
+                is_editorial: false,
+                bar_bg: Color32::from_rgb(17, 13, 15),
+                panel_bg: Color32::from_rgb(32, 23, 27),
+                accent: Color32::from_rgb(244, 63, 94),
+                accent_text: Color32::from_rgb(25, 7, 12),
+                bar_top_border: Color32::from_rgb(59, 39, 48),
+                bar_bottom_border: Color32::from_rgb(59, 39, 48),
+                btn_bg: Color32::from_rgb(40, 28, 34),
+                btn_border: Color32::from_rgb(59, 39, 48),
+                btn_text: Color32::from_rgb(247, 238, 242),
+                btn_rounding: 7.0,
+                title_color: Color32::from_rgb(247, 238, 242),
+                stat_color: Color32::from_rgb(181, 154, 165),
+                scrubber_track: Color32::from_rgb(59, 39, 48),
+                scrubber_knob: Color32::from_rgb(244, 63, 94),
+                frame_mat: None,
+                frame_border: Color32::from_rgb(59, 39, 48),
+                top_bar_h: 56.0,
+                bottom_bar_h: 46.0,
+                canvas_bg_flat: Color32::from_rgb(26, 19, 22),
+            },
+            UiTheme::RoyalAmethyst => Self {
+                is_editorial: false,
+                bar_bg: Color32::from_rgb(15, 13, 22),
+                panel_bg: Color32::from_rgb(29, 25, 43),
+                accent: Color32::from_rgb(139, 92, 246),
+                accent_text: Color32::from_rgb(18, 9, 36),
+                bar_top_border: Color32::from_rgb(53, 45, 79),
+                bar_bottom_border: Color32::from_rgb(53, 45, 79),
+                btn_bg: Color32::from_rgb(37, 32, 56),
+                btn_border: Color32::from_rgb(53, 45, 79),
+                btn_text: Color32::from_rgb(242, 239, 250),
+                btn_rounding: 7.0,
+                title_color: Color32::from_rgb(242, 239, 250),
+                stat_color: Color32::from_rgb(166, 156, 196),
+                scrubber_track: Color32::from_rgb(53, 45, 79),
+                scrubber_knob: Color32::from_rgb(139, 92, 246),
+                frame_mat: None,
+                frame_border: Color32::from_rgb(53, 45, 79),
+                top_bar_h: 56.0,
+                bottom_bar_h: 46.0,
+                canvas_bg_flat: Color32::from_rgb(23, 20, 35),
+            },
+            UiTheme::SolarGold => Self {
+                is_editorial: false,
+                bar_bg: Color32::from_rgb(15, 14, 11),
+                panel_bg: Color32::from_rgb(31, 28, 21),
+                accent: Color32::from_rgb(245, 158, 11),
+                accent_text: Color32::from_rgb(23, 18, 4),
+                bar_top_border: Color32::from_rgb(59, 52, 35),
+                bar_bottom_border: Color32::from_rgb(59, 52, 35),
+                btn_bg: Color32::from_rgb(40, 35, 25),
+                btn_border: Color32::from_rgb(59, 52, 35),
+                btn_text: Color32::from_rgb(247, 244, 235),
+                btn_rounding: 7.0,
+                title_color: Color32::from_rgb(247, 244, 235),
+                stat_color: Color32::from_rgb(181, 171, 146),
+                scrubber_track: Color32::from_rgb(59, 52, 35),
+                scrubber_knob: Color32::from_rgb(245, 158, 11),
+                frame_mat: None,
+                frame_border: Color32::from_rgb(59, 52, 35),
+                top_bar_h: 56.0,
+                bottom_bar_h: 46.0,
+                canvas_bg_flat: Color32::from_rgb(24, 22, 17),
             },
         }
     }
@@ -2902,7 +2990,18 @@ impl RocaVisorApp {
                                         .color(TEXT_MUTED),
                                 );
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if Self::theme_btn(
+                                        ui,
+                                        p,
+                                        "Emerald Rock",
+                                        self.config.ui_theme == UiTheme::EmeraldRock,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.set_theme(ctx, UiTheme::EmeraldRock);
+                                    }
                                     if Self::theme_btn(
                                         ui,
                                         p,
@@ -2924,6 +3023,42 @@ impl RocaVisorApp {
                                     .clicked()
                                     {
                                         self.set_theme(ctx, UiTheme::CyberNeon);
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if Self::theme_btn(
+                                        ui,
+                                        p,
+                                        "Carmesí",
+                                        self.config.ui_theme == UiTheme::CrimsonVelvet,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.set_theme(ctx, UiTheme::CrimsonVelvet);
+                                    }
+                                    if Self::theme_btn(
+                                        ui,
+                                        p,
+                                        "Amatista",
+                                        self.config.ui_theme == UiTheme::RoyalAmethyst,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.set_theme(ctx, UiTheme::RoyalAmethyst);
+                                    }
+                                    if Self::theme_btn(
+                                        ui,
+                                        p,
+                                        "Oro",
+                                        self.config.ui_theme == UiTheme::SolarGold,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.set_theme(ctx, UiTheme::SolarGold);
                                     }
                                 });
                                 if self.config.ui_theme == UiTheme::WarmEditorial {

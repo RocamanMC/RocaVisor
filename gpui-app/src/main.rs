@@ -155,9 +155,13 @@ struct RocaVisorGpui {
 
     // OCR local (0 MB) & IA visual opcional (CLIP ONNX)
     ocr_index: OcrIndex,
+    #[allow(dead_code)]
     ocr_rx: Option<Receiver<OcrEvent>>,
+    #[allow(dead_code)]
     ocr_status: Option<String>,
+    #[allow(dead_code)]
     ai_rx: Option<Receiver<AiEvent>>,
+    #[allow(dead_code)]
     ai_status: Option<String>,
     ai_filter: Option<HashSet<String>>,
 
@@ -924,6 +928,7 @@ impl RocaVisorGpui {
         cx.notify();
     }
 
+    #[allow(dead_code)]
     fn start_ocr(&mut self, cx: &mut Context<Self>) {
         if self.ocr_rx.is_some() {
             return;
@@ -938,6 +943,7 @@ impl RocaVisorGpui {
         self.poll_ocr_loop(cx);
     }
 
+    #[allow(dead_code)]
     fn poll_ocr_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -991,6 +997,7 @@ impl RocaVisorGpui {
         .detach();
     }
 
+    #[allow(dead_code)]
     fn start_ai_index(&mut self, cx: &mut Context<Self>) {
         if self.ai_rx.is_some() {
             return;
@@ -1005,6 +1012,7 @@ impl RocaVisorGpui {
         self.poll_ai_loop(cx);
     }
 
+    #[allow(dead_code)]
     fn start_ai_search(&mut self, cx: &mut Context<Self>) {
         let q = self.search_query.trim().to_string();
         if q.is_empty() {
@@ -1020,6 +1028,7 @@ impl RocaVisorGpui {
         self.poll_ai_loop(cx);
     }
 
+    #[allow(dead_code)]
     fn poll_ai_loop(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -1116,11 +1125,22 @@ impl RocaVisorGpui {
     fn render_titlebar(&self, p: Palette, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_max = window.is_maximized();
         let has_img = !self.files.is_empty();
+        let win_w = f32::from(window.viewport_size().width);
+        let compact = win_w < 980.0;
+        let hide_title = win_w < 780.0;
         let current_name = self
             .files
             .get(self.current)
             .map(|pb| file_name_str(pb))
             .unwrap_or_else(|| "RocaView".to_string());
+
+        let left_btn = |id: &'static str, icon: &'static str, label: &'static str, active: bool| {
+            if compact {
+                icon_btn(id, icon, p, active).into_any_element()
+            } else {
+                icon_label_btn(id, icon, label, p, active).into_any_element()
+            }
+        };
 
         div()
             .w_full()
@@ -1133,80 +1153,100 @@ impl RocaVisorGpui {
             .border_b_1()
             .border_color(rgb(p.border))
             .pl_3()
-            // Izquierda: icono real + botones con icono y texto
+            // Izquierda: icono real + botones (compactos en ventanas estrechas)
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(img("app-icon.png").w(px(26.0)).h(px(26.0)).rounded(px(7.0)).mr_1())
+                    .child(img(p.app_icon).w(px(26.0)).h(px(26.0)).rounded(px(7.0)).mr_1())
                     .child(
-                        icon_label_btn("btn-open", "icons/image.svg", "Abrir", p, false)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_file(cx))),
+                        div()
+                            .id("btn-open-wrap")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_file(cx)))
+                            .child(left_btn("btn-open", "icons/image.svg", "Abrir", false)),
                     )
                     .child(
-                        icon_label_btn("btn-folder", "icons/folder.svg", "Carpeta", p, false)
-                            .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
+                        div()
+                            .id("btn-folder-wrap")
+                            .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx)))
+                            .child(left_btn("btn-folder", "icons/folder.svg", "Carpeta", false)),
                     )
                     .child(
-                        icon_label_btn(
-                            "btn-grid",
-                            "icons/grid.svg",
-                            if self.grid_mode { "Visor" } else { "Galería" },
-                            p,
-                            self.grid_mode,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.grid_mode = !this.grid_mode;
-                            if this.grid_mode {
-                                this.request_gallery_thumbs(cx);
-                            }
-                            cx.notify();
-                        })),
+                        div()
+                            .id("btn-grid-wrap")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.grid_mode = !this.grid_mode;
+                                if this.grid_mode {
+                                    this.request_gallery_thumbs(cx);
+                                }
+                                cx.notify();
+                            }))
+                            .child(left_btn(
+                                "btn-grid",
+                                "icons/grid.svg",
+                                if self.grid_mode { "Visor" } else { "Galería" },
+                                self.grid_mode,
+                            )),
                     )
                     .child(
-                        icon_label_btn(
-                            "btn-strip",
-                            "icons/strip.svg",
-                            "Miniaturas",
-                            p,
-                            self.config.show_filmstrip,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.config.show_filmstrip = !this.config.show_filmstrip;
-                            this.save_cfg();
-                            cx.notify();
-                        })),
+                        div()
+                            .id("btn-strip-wrap")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config.show_filmstrip = !this.config.show_filmstrip;
+                                this.save_cfg();
+                                cx.notify();
+                            }))
+                            .child(left_btn(
+                                "btn-strip",
+                                "icons/strip.svg",
+                                "Miniaturas",
+                                self.config.show_filmstrip,
+                            )),
                     ),
             )
             // Centro: zona arrastrable con nombre del archivo actual
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
                     .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .px_3()
+                    .px_2()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.text))
-                            .truncate()
-                            .child(current_name),
-                    ),
+                    .when(!hide_title, |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(p.text))
+                                .truncate()
+                                .child(current_name),
+                        )
+                    }),
             )
-            // Derecha: herramientas compactas + controles ventana
+            // Derecha: herramientas (se recortan antes que los controles) + controles fijos
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .h_full()
-                    .gap_1p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w_0()
+                            .overflow_hidden()
                     .child(
                         icon_btn("btn-zout", "icons/zoom-out.svg", p, false).on_click(
                             cx.listener(|this, _, _, cx| {
@@ -1340,10 +1380,12 @@ impl RocaVisorGpui {
                                 this.context_menu_pos = None;
                                 cx.notify();
                             })),
+                    ),
                     )
-                    .child(div().w(px(1.0)).h(px(22.0)).mx_1().bg(rgb(p.border)))
+                    .child(div().flex_shrink_0().w(px(1.0)).h(px(22.0)).mx_1().bg(rgb(p.border)))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .h_full()
@@ -1471,35 +1513,109 @@ impl RocaVisorGpui {
                             .child(
                                 div()
                                     .flex()
-                                    .flex_row()
-                                    .gap_2()
+                                    .flex_col()
+                                    .gap_1p5()
                                     .child(
-                                        pill_choice(
-                                            "t-warm",
-                                            "Warm Editorial",
-                                            p,
-                                            self.config.ui_theme == UiTheme::WarmEditorial,
-                                        )
-                                        .flex_1()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.ui_theme = UiTheme::WarmEditorial;
-                                            this.save_cfg();
-                                            cx.notify();
-                                        })),
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1p5()
+                                            .child(
+                                                theme::theme_card_btn(
+                                                    "t-emerald",
+                                                    "app-icon.png",
+                                                    "Esmeralda",
+                                                    p,
+                                                    self.config.ui_theme == UiTheme::EmeraldRock,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.config.ui_theme = UiTheme::EmeraldRock;
+                                                    theme::apply_window_icon(window, UiTheme::EmeraldRock);
+                                                    this.save_cfg();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                theme::theme_card_btn(
+                                                    "t-warm",
+                                                    "app-icon-warm.png",
+                                                    "Ámbar",
+                                                    p,
+                                                    self.config.ui_theme == UiTheme::WarmEditorial,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.config.ui_theme = UiTheme::WarmEditorial;
+                                                    theme::apply_window_icon(window, UiTheme::WarmEditorial);
+                                                    this.save_cfg();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                theme::theme_card_btn(
+                                                    "t-neon",
+                                                    "app-icon-neon.png",
+                                                    "Neón",
+                                                    p,
+                                                    self.config.ui_theme == UiTheme::CyberNeon,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.config.ui_theme = UiTheme::CyberNeon;
+                                                    theme::apply_window_icon(window, UiTheme::CyberNeon);
+                                                    this.save_cfg();
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     )
                                     .child(
-                                        pill_choice(
-                                            "t-neon",
-                                            "Cyber Neon",
-                                            p,
-                                            self.config.ui_theme == UiTheme::CyberNeon,
-                                        )
-                                        .flex_1()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.config.ui_theme = UiTheme::CyberNeon;
-                                            this.save_cfg();
-                                            cx.notify();
-                                        })),
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap_1p5()
+                                            .child(
+                                                theme::theme_card_btn(
+                                                    "t-crimson",
+                                                    "app-icon-crimson.png",
+                                                    "Carmesí",
+                                                    p,
+                                                    self.config.ui_theme == UiTheme::CrimsonVelvet,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.config.ui_theme = UiTheme::CrimsonVelvet;
+                                                    theme::apply_window_icon(window, UiTheme::CrimsonVelvet);
+                                                    this.save_cfg();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                theme::theme_card_btn(
+                                                    "t-amethyst",
+                                                    "app-icon-amethyst.png",
+                                                    "Amatista",
+                                                    p,
+                                                    self.config.ui_theme == UiTheme::RoyalAmethyst,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.config.ui_theme = UiTheme::RoyalAmethyst;
+                                                    theme::apply_window_icon(window, UiTheme::RoyalAmethyst);
+                                                    this.save_cfg();
+                                                    cx.notify();
+                                                })),
+                                            )
+                                            .child(
+                                                theme::theme_card_btn(
+                                                    "t-gold",
+                                                    "app-icon-gold.png",
+                                                    "Oro",
+                                                    p,
+                                                    self.config.ui_theme == UiTheme::SolarGold,
+                                                )
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.config.ui_theme = UiTheme::SolarGold;
+                                                    theme::apply_window_icon(window, UiTheme::SolarGold);
+                                                    this.save_cfg();
+                                                    cx.notify();
+                                                })),
+                                            ),
                                     ),
                             ),
                     )
@@ -1633,42 +1749,6 @@ impl RocaVisorGpui {
                             this.settings_open = false;
                             cx.notify();
                         })),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_2()
-                            .child(
-                                pill_choice(
-                                    "set-ocr",
-                                    self.ocr_status
-                                        .clone()
-                                        .unwrap_or_else(|| format!("OCR ({})", self.ocr_index.count())),
-                                    p,
-                                    self.ocr_rx.is_some(),
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_ocr(cx);
-                                    this.settings_open = false;
-                                })),
-                            )
-                            .child(
-                                pill_choice(
-                                    "set-ai",
-                                    self.ai_status
-                                        .clone()
-                                        .unwrap_or_else(|| "Indexar IA".to_string()),
-                                    p,
-                                    self.ai_rx.is_some(),
-                                )
-                                .flex_1()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_ai_index(cx);
-                                    this.settings_open = false;
-                                })),
-                            ),
                     ),
             )
     }
@@ -2741,7 +2821,7 @@ impl RocaVisorGpui {
                     .flex_col()
                     .items_center()
                     .gap_4()
-                    .child(img("app-icon.png").w(px(64.0)).h(px(64.0)).rounded(px(16.0)).shadow_md())
+                    .child(img(p.app_icon).w(px(64.0)).h(px(64.0)).rounded(px(16.0)).shadow_md())
                     .child(
                         div()
                             .text_2xl()
@@ -2780,7 +2860,7 @@ impl RocaVisorGpui {
     fn render_gallery(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let filtered = self.filtered_indices();
         let search_display = if self.search_query.is_empty() {
-            "Clic y escribe para buscar (nombre / OCR / IA)...".to_string()
+            "Clic y escribe para buscar...".to_string()
         } else {
             self.search_query.clone()
         };
@@ -2844,28 +2924,6 @@ impl RocaVisorGpui {
                             )),
                         )
                     })
-                    .child(
-                        pill_choice(
-                            "gal-ai-srch",
-                            self.ai_status.as_deref().unwrap_or("Buscar IA").to_string(),
-                            p,
-                            self.ai_filter.is_some(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.start_ai_search(cx))),
-                    )
-                    .child(
-                        pill_choice(
-                            "gal-ocr",
-                            self.ocr_status.as_deref().unwrap_or("Indexar OCR").to_string(),
-                            p,
-                            self.ocr_rx.is_some(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.start_ocr(cx))),
-                    )
-                    .child(
-                        pill_choice("gal-ai-idx", "Indexar IA", p, self.ai_rx.is_some())
-                            .on_click(cx.listener(|this, _, _, cx| this.start_ai_index(cx))),
-                    )
                     .child(div().flex_1())
                     .children([SortMode::Name, SortMode::Date, SortMode::Size].into_iter().enumerate().map(|(si, m)| {
                         let active = self.sort_mode == m;
@@ -3484,14 +3542,16 @@ impl RocaVisorGpui {
                         .w(px(40.0))
                         .h(px(48.0))
                         .rounded(px(10.0))
-                        .bg(rgba(0x101218cc))
+                        .bg(rgba((p.panel << 8) | 0xdd))
                         .border_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(p.accent))
+                        .shadow_md()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .child(svg_icon("icons/prev.svg", 18.0, p.text))
+                        .hover(|s| s.bg(rgb(p.btn_hover)))
+                        .child(svg_icon("icons/chevron-left.svg", 20.0, p.accent))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| this.nav(-1, cx))),
                 )
@@ -3507,14 +3567,16 @@ impl RocaVisorGpui {
                         .w(px(40.0))
                         .h(px(48.0))
                         .rounded(px(10.0))
-                        .bg(rgba(0x101218cc))
+                        .bg(rgba((p.panel << 8) | 0xdd))
                         .border_1()
-                        .border_color(rgb(p.border))
+                        .border_color(rgb(p.accent))
+                        .shadow_md()
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .child(svg_icon("icons/next.svg", 18.0, p.text))
+                        .hover(|s| s.bg(rgb(p.btn_hover)))
+                        .child(svg_icon("icons/chevron-right.svg", 20.0, p.accent))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| this.nav(1, cx))),
                 )
@@ -4392,7 +4454,7 @@ fn main() {
         .with_assets(EmbeddedAssets)
         .run(move |cx| {
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                window_bounds: Some(WindowBounds::Maximized(Bounds::centered(
                     None,
                     size(px(cfg.window_width.max(640.0)), px(cfg.window_height.max(420.0))),
                     cx,
@@ -4407,7 +4469,8 @@ fn main() {
             };
             let initial_clone = initial.clone();
             let cfg_clone = cfg.clone();
-            cx.open_window(options, move |_window, cx| {
+            cx.open_window(options, move |window, cx| {
+                theme::apply_window_icon(window, cfg_clone.ui_theme);
                 cx.new(|cx| RocaVisorGpui::new(cx, initial_clone, cfg_clone))
             })
             .detach();

@@ -45,6 +45,11 @@ impl AssetSource for EmbeddedAssets {
             "icons/square.svg" => Some(include_bytes!("../assets/icons/square.svg")),
             "icons/eraser.svg" => Some(include_bytes!("../assets/icons/eraser.svg")),
             "app-icon.png" => Some(include_bytes!("../../assets/rocavisor.png")),
+            "app-icon-warm.png" => Some(include_bytes!("../../assets/rocavisor-warm.png")),
+            "app-icon-neon.png" => Some(include_bytes!("../../assets/rocavisor-neon.png")),
+            "app-icon-crimson.png" => Some(include_bytes!("../../assets/rocavisor-crimson.png")),
+            "app-icon-amethyst.png" => Some(include_bytes!("../../assets/rocavisor-amethyst.png")),
+            "app-icon-gold.png" => Some(include_bytes!("../../assets/rocavisor-gold.png")),
             _ => None,
         };
         Ok(bytes.map(Cow::Borrowed))

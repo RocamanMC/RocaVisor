@@ -18,13 +18,17 @@ impl Default for EditorialBorder {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiTheme {
+    EmeraldRock,
     WarmEditorial,
     CyberNeon,
+    CrimsonVelvet,
+    RoyalAmethyst,
+    SolarGold,
 }
 
 impl Default for UiTheme {
     fn default() -> Self {
-        Self::WarmEditorial
+        Self::EmeraldRock
     }
 }
 
@@ -117,7 +121,7 @@ impl Default for AppConfig {
             lock_zoom_across_images: false,
             confirm_delete: true,
             slideshow_secs: 3,
-            ui_theme: UiTheme::WarmEditorial,
+            ui_theme: UiTheme::EmeraldRock,
             editorial_border: EditorialBorder::White,
             show_metadata: true,
             show_minimap: true,

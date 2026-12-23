@@ -4106,6 +4106,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "raw-window-handle",
  "resvg 0.44.0",
  "rfd",
  "serde",
