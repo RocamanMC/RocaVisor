@@ -287,6 +287,7 @@ pub fn theme_card_btn(
 
     div()
         .id(id)
+        .w_0()
         .flex_1()
         .h(px(34.0))
         .px_2()
