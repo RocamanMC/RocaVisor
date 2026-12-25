@@ -350,6 +350,9 @@ pub struct RocaVisorApp {
     delete_confirm_open: bool,
     dont_ask_delete_again: bool,
 
+    // Modal de atajos de teclado (F1)
+    shortcuts_open: bool,
+
     // Índice OCR local (0 MB de modelos; proceso aparte de Windows)
     ocr_index: OcrIndex,
     ocr_rx: Option<Receiver<OcrEvent>>,
@@ -444,6 +447,7 @@ impl RocaVisorApp {
             jump_input_focus: false,
             delete_confirm_open: false,
             dont_ask_delete_again: false,
+            shortcuts_open: false,
             ocr_index: OcrIndex::load(),
             ocr_rx: None,
             ocr_status: None,
@@ -503,6 +507,7 @@ impl RocaVisorApp {
         self.scanning = true;
     }
 
+    #[allow(dead_code)]
     fn start_ocr_indexing(&mut self) {
         if self.ocr_rx.is_some() {
             self.set_toast("El indexado OCR ya está en marcha");
@@ -517,6 +522,7 @@ impl RocaVisorApp {
         self.set_toast("Indexando texto en segundo plano (proceso aparte)...");
     }
 
+    #[allow(dead_code)]
     fn start_ai_indexing(&mut self) {
         if self.ai_rx.is_some() {
             self.set_toast("La IA visual ya está trabajando");
@@ -531,6 +537,7 @@ impl RocaVisorApp {
         self.set_toast("Indexando fotos con CLIP (1ª vez descarga ~150 MB)...");
     }
 
+    #[allow(dead_code)]
     fn start_ai_search(&mut self) {
         let q = self.gallery_search.trim().to_string();
         if q.is_empty() {
@@ -1553,11 +1560,16 @@ impl RocaVisorApp {
                 apply_crop = true;
             }
 
+            if i.key_pressed(Key::F1) {
+                self.shortcuts_open = !self.shortcuts_open;
+            }
             if i.key_pressed(Key::F11) {
                 toggle_fs = true;
             }
             if i.key_pressed(Key::Escape) {
-                if self.eyedropper_mode {
+                if self.shortcuts_open {
+                    self.shortcuts_open = false;
+                } else if self.eyedropper_mode {
                     self.eyedropper_mode = false;
                 } else if self.jump_input_open {
                     self.jump_input_open = false;
@@ -3157,43 +3169,17 @@ impl RocaVisorApp {
                                     self.editor_open = !self.editor_open;
                                     ui.close_menu();
                                 }
-                                let ocr_label = if let Some(ref st) = self.ocr_status {
-                                    st.clone()
-                                } else {
-                                    format!("Indexar texto OCR ({})", self.ocr_index.count())
-                                };
                                 if Self::theme_btn(
                                     ui,
                                     p,
-                                    &ocr_label,
-                                    self.ocr_rx.is_some(),
-                                    self.current_folder.is_some() && self.ocr_rx.is_none(),
+                                    "Atajos de teclado (F1)",
+                                    self.shortcuts_open,
+                                    true,
                                 )
-                                .on_hover_text(
-                                    "Lee el texto de las capturas con Windows OCR (0 MB extra, proceso aparte)",
-                                )
+                                .on_hover_text("Ver todos los atajos de teclado y ratón")
                                 .clicked()
                                 {
-                                    self.start_ocr_indexing();
-                                    ui.close_menu();
-                                }
-                                let ai_label = self
-                                    .ai_status
-                                    .as_deref()
-                                    .unwrap_or("Indexar visual IA (CLIP)");
-                                if Self::theme_btn(
-                                    ui,
-                                    p,
-                                    ai_label,
-                                    self.ai_rx.is_some(),
-                                    self.current_folder.is_some() && self.ai_rx.is_none(),
-                                )
-                                .on_hover_text(
-                                    "Búsqueda visual opcional (CLIP ONNX en proceso aparte; 1ª vez ~150 MB)",
-                                )
-                                .clicked()
-                                {
-                                    self.start_ai_indexing();
+                                    self.shortcuts_open = true;
                                     ui.close_menu();
                                 }
                                 ui.add_space(2.0);
@@ -3764,58 +3750,12 @@ impl RocaVisorApp {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new("Buscar:").size(13.0).color(TEXT_MUTED));
             let search = egui::TextEdit::singleline(&mut self.gallery_search)
-                .desired_width(230.0)
-                .hint_text("Nombre o texto (OCR)...");
+                .desired_width(240.0)
+                .hint_text("Buscar por nombre...");
             ui.add(search);
             if !self.gallery_search.is_empty() && Self::theme_btn(ui, p, "Limpiar", false, true).clicked() {
                 self.gallery_search.clear();
                 self.ai_filter_paths = None;
-            }
-
-            ui.add_space(10.0);
-            let ai_search_label = self
-                .ai_status
-                .as_deref()
-                .unwrap_or("Buscar IA");
-            if Self::theme_btn(
-                ui,
-                p,
-                ai_search_label,
-                self.ai_filter_paths.is_some() || self.ai_rx.is_some(),
-                !self.gallery_search.trim().is_empty() && self.ai_rx.is_none(),
-            )
-            .on_hover_text("Buscar por contenido visual (CLIP ONNX, ej. 'perro en la playa', 'minecraft')")
-            .clicked()
-            {
-                self.start_ai_search();
-            }
-            if Self::theme_btn(
-                ui,
-                p,
-                "Indexar IA",
-                self.ai_rx.is_some(),
-                self.current_folder.is_some() && self.ai_rx.is_none(),
-            )
-            .on_hover_text("Indexar visualmente esta carpeta con CLIP ONNX (proceso aparte)")
-            .clicked()
-            {
-                self.start_ai_indexing();
-            }
-            let ocr_btn_label = self
-                .ocr_status
-                .as_deref()
-                .unwrap_or("Indexar OCR");
-            if Self::theme_btn(
-                ui,
-                p,
-                ocr_btn_label,
-                self.ocr_rx.is_some(),
-                self.current_folder.is_some() && self.ocr_rx.is_none(),
-            )
-            .on_hover_text("Indexar texto dentro de las imágenes (Windows OCR, 0 MB extra)")
-            .clicked()
-            {
-                self.start_ocr_indexing();
             }
 
             ui.add_space(14.0);
@@ -4231,6 +4171,113 @@ impl RocaVisorApp {
                     }
                 });
             });
+    }
+
+    fn render_shortcuts_dialog(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_open {
+            return;
+        }
+        let p = self.palette();
+        let mut close = false;
+        egui::Window::new("Atajos de teclado")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(self.glass_card_frame(14.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(520.0);
+                let section = |ui: &mut egui::Ui, title: &str, rows: &[(&str, &str)]| {
+                    ui.label(
+                        RichText::new(title)
+                            .size(11.5)
+                            .strong()
+                            .color(p.accent),
+                    );
+                    ui.add_space(3.0);
+                    egui::Grid::new(format!("sc_{title}"))
+                        .num_columns(2)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            for (key, desc) in rows {
+                                ui.label(
+                                    RichText::new(*key)
+                                        .size(11.5)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.label(RichText::new(*desc).size(11.5).color(TEXT_MUTED));
+                                ui.end_row();
+                            }
+                        });
+                    ui.add_space(8.0);
+                };
+
+                ui.columns(2, |cols| {
+                    section(
+                        &mut cols[0],
+                        "Navegación y vistas",
+                        &[
+                            ("← / →  o  A / D", "Anterior / siguiente"),
+                            ("Espacio / AvPág", "Siguiente imagen"),
+                            ("Inicio / Fin", "Primera / última"),
+                            ("G", "Abrir / cerrar galería"),
+                            ("F11 / Doble clic", "Pantalla completa"),
+                            ("0 / F", "Ajustar a ventana"),
+                            ("+ / -", "Acercar / alejar"),
+                            ("Q", "Comparar dos imágenes"),
+                        ],
+                    );
+                    section(
+                        &mut cols[0],
+                        "Archivo y portapapeles",
+                        &[
+                            ("Ctrl + O", "Abrir archivo"),
+                            ("Ctrl + C", "Copiar imagen"),
+                            ("Ctrl + Shift + C", "Copiar ruta"),
+                            ("Ctrl + V", "Pegar imagen"),
+                            ("Ctrl + S", "Guardar como..."),
+                            ("F2", "Renombrar archivo"),
+                            ("Supr", "Enviar a papelera"),
+                        ],
+                    );
+                    section(
+                        &mut cols[1],
+                        "Herramientas y edición",
+                        &[
+                            ("K", "Recortar imagen"),
+                            ("Enter (recorte)", "Aplicar recorte"),
+                            ("M", "Pincel / anotar"),
+                            ("Ctrl + Z / Y", "Deshacer / rehacer trazo"),
+                            ("E", "Editor rápido"),
+                            ("R / Shift + R", "Rotar 90°"),
+                            ("H", "Voltear horizontal"),
+                            ("C", "Cuentagotas de color"),
+                        ],
+                    );
+                    section(
+                        &mut cols[1],
+                        "Paneles y ratón",
+                        &[
+                            ("F1", "Ver esta ayuda de atajos"),
+                            ("I", "Información y EXIF"),
+                            ("P / Presentación", "Pase de diapositivas"),
+                            ("Rueda", "Zoom (o cambiar foto)"),
+                            ("Arrastrar", "Mover imagen"),
+                            ("Esc", "Cerrar modo / ventana"),
+                        ],
+                    );
+                });
+
+                ui.add_space(4.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if Self::theme_btn(ui, p, "Cerrar (Esc)", false, true).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.shortcuts_open = false;
+        }
     }
 
     fn render_delete_dialog(&mut self, ctx: &egui::Context) {
@@ -5819,6 +5866,7 @@ impl eframe::App for RocaVisorApp {
         self.render_info_overlay(ctx);
         self.render_rename_dialog(ctx);
         self.render_delete_dialog(ctx);
+        self.render_shortcuts_dialog(ctx);
         self.render_toast(ctx);
 
         if self.config_dirty {
